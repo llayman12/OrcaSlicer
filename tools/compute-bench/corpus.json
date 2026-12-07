@@ -12,6 +12,11 @@
         "from": "User",
         "name": "compute-bench process"
     },
+    "filament": {
+        "type": "filament",
+        "from": "User",
+        "name": "compute-bench filament"
+    },
     "cases": [
         {
             "id": "benchy",
@@ -39,11 +44,19 @@
         {
             "id": "plate_64_cubes",
             "model": "resources/handy_models/OrcaCube_v2.drc",
+            "slice": 1,
             "args": ["--arrange", "1", "--repetitions", "64"]
         },
         {
-            "id": "orcasliced_3mf",
-            "model": "resources/handy_models/OrcaSliced.3mf"
+            "id": "orcasliced_3_filaments",
+            "model": "resources/handy_models/OrcaSliced.3mf",
+            "process": {"enable_prime_tower": "1"},
+            "filaments": [
+                {"filament_colour": ["#202020"]},
+                {"filament_colour": ["#F0F0F0"]},
+                {"filament_colour": ["#2060FF"]}
+            ],
+            "args": ["--arrange", "1"]
         }
     ]
 }

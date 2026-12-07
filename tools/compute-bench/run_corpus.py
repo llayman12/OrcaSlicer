@@ -5,9 +5,13 @@ For every case in corpus.json this runs the CLI the way tests/cli does, with sta
 presets and ORCA_SOURCE_DATE_EPOCH set so that a slice repeats, and writes to --out:
 
     gcode/<case>.gcode    the G-code of the first run, ready for scripts/gcode_fingerprint.py
-    logs/<case>.runN.log  the CLI's output at --debug 3
-    summary.json          status, wall time, result.json and G-code digests per case
-    summary.md            the same as tables, with the time between log lines per case
+    logs/<case>.runN.log  the CLI's log at --debug 3, and .runN.out with what it printed
+    perf/<case>.txt       with --perf: CPU time per function, from one more run under perf
+    summary.json          status, wall time, stages, result.json and G-code digests per case
+    summary.md            the same as tables
+
+The time per stage comes from the status lines the CLI writes to --pipe, stamped as they
+arrive. The log itself carries no times.
 
 Two binaries are compared by fingerprinting both gcode/ folders:
 
@@ -19,16 +23,17 @@ Exits 1 when a case fails to slice or does not repeat, after writing the summary
 """
 
 import argparse
-import datetime
 import hashlib
 import json
 import math
 import os
 import re
+import select
 import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -36,10 +41,11 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(REPO, "scripts"))
 import gcode_fingerprint  # noqa: E402
 
-# "[info]\t2026-12-07 12:00:00.123456 [Thread 0x...]: message", from src/libslic3r/utils.cpp.
-LOG_LINE = re.compile(r"^\[(\w+)\]\s+(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+) \[Thread [^\]]*\]: (.*)$")
 SOURCE_DATE_EPOCH = "1000000000"
 CASE_TIMEOUT_S = 45 * 60
+BEFORE_FIRST_STATUS = "(loading and arranging)"
+# "    12.34%  orca-slicer  [.] Slic3r::slice_facet(...)", from perf report --sort dso,symbol.
+PERF_ROW = re.compile(r"^\s*([\d.]+)%\s+(\S+)\s+\[.\]\s+(.*)$")
 
 
 def write_stl(path, triangles, count):
@@ -115,50 +121,139 @@ def make_model(spec, work):
     return path
 
 
-def stage_gaps(log_path):
-    """Time between consecutive log lines, summed per message, and the whole span in seconds."""
-    stamps = []
-    with open(log_path, errors="replace") as f:
-        for line in f:
-            m = LOG_LINE.match(line.rstrip("\n"))
-            if m:
-                when = datetime.datetime.strptime(m.group(2), "%Y-%m-%d %H:%M:%S.%f")
-                # Ids and sizes differ per run; the message kind is what repeats.
-                stamps.append((when, re.sub(r"\d+", "#", m.group(3))[:70]))
-    gaps = {}
-    for (start, message), (end, _) in zip(stamps, stamps[1:]):
-        gaps[message] = gaps.get(message, 0.0) + (end - start).total_seconds()
-    span = (stamps[-1][0] - stamps[0][0]).total_seconds() if len(stamps) > 1 else 0.0
-    return sorted(gaps.items(), key=lambda item: -item[1]), span
+class StatusPipe:
+    """The FIFO the CLI writes its slicing status to, with a time on every line read."""
+
+    def __init__(self, path):
+        self.path = path
+        self.events = []  # (perf_counter, status dict)
+        os.mkfifo(path)
+        self._read_fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        # Our own writing end, so that the pipe never reads as closed before the CLI opens it.
+        self._write_fd = os.open(path, os.O_WRONLY)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._read, daemon=True)
+        self._thread.start()
+
+    def _read(self):
+        pending = b""
+        while True:
+            stopping = self._stop.is_set()
+            ready, _, _ = select.select([self._read_fd], [], [], 0.0 if stopping else 0.05)
+            if not ready:
+                if stopping:
+                    return
+                continue
+            now = time.perf_counter()
+            pending += os.read(self._read_fd, 65536)
+            *lines, pending = pending.split(b"\n")
+            for line in lines:
+                try:
+                    self.events.append((now, json.loads(line)))
+                except ValueError:
+                    pass
+
+    def close(self):
+        self._stop.set()
+        self._thread.join()
+        os.close(self._write_fd)
+        os.close(self._read_fd)
+        os.remove(self.path)
 
 
-def run_case(binary, corpus, case, work, out, repeat):
+def stage_times(events, started, ended):
+    """Seconds from each status message to the next, summed per message, in the order first seen.
+
+    The CLI only passes on a status whose percentage is above the last one, so a stage that runs
+    again for a second object is counted under the stage that was running before it.
+    """
+    marks = [(started, BEFORE_FIRST_STATUS)]
+    for when, status in events:
+        if "message" in status:
+            # The layer number in "Generating G-code: layer 12" is not part of the stage.
+            marks.append((when, re.sub(r"\d+", "#", status["message"])))
+    stages = {}
+    for (begin, message), (end, _) in zip(marks, marks[1:] + [(ended, None)]):
+        stages[message] = stages.get(message, 0.0) + max(0.0, end - begin)
+    return [[message, round(seconds, 3)] for message, seconds in stages.items()]
+
+
+def write_presets(corpus, case, case_dir):
+    """The case's preset files: [machine, process] and one per filament."""
+
+    def write(name, preset):
+        path = os.path.join(case_dir, name + ".json")
+        with open(path, "w") as f:
+            json.dump(preset, f, indent=4)
+        return path
+
+    settings = [write(kind, dict(corpus[kind], **case.get(kind, {}))) for kind in ("machine", "process")]
+    filaments = [write(f"filament_{n + 1}", dict(corpus["filament"], name=f"{corpus['filament']['name']} {n + 1}", **filament))
+                 for n, filament in enumerate(case.get("filaments", []))]
+    return settings, filaments
+
+
+def command(binary, case, case_dir, settings, filaments, model, run_dir, log_path, pipe_path):
+    cmd = [binary, "--datadir", os.path.join(case_dir, "datadir"), "--load-settings", ";".join(settings)]
+    if filaments:
+        cmd += ["--load-filaments", ";".join(filaments)]
+    # Without --logfile the CLI logs to a file of its own naming in the working folder, and nothing to the console.
+    return cmd + [*case.get("args", []), "--debug", "3", "--logfile", log_path, "--pipe", pipe_path,
+                  "--slice", str(case.get("slice", 0)), "--outputdir", run_dir, model]
+
+
+def slice_once(cmd, run_dir, out_path, pipe_path, wrapper=()):
+    """Run one slice. Returns (exit code or "timeout", wall seconds, stages)."""
+    shutil.rmtree(run_dir, ignore_errors=True)
+    os.makedirs(run_dir)
+    pipe = StatusPipe(pipe_path)
+    started = time.perf_counter()
+    with open(out_path, "wb") as printed:
+        try:
+            code = subprocess.run([*wrapper, *cmd], stdout=printed, stderr=subprocess.STDOUT, timeout=CASE_TIMEOUT_S,
+                                  env=dict(os.environ, ORCA_SOURCE_DATE_EPOCH=SOURCE_DATE_EPOCH)).returncode
+        except subprocess.TimeoutExpired:
+            code = "timeout"
+    ended = time.perf_counter()
+    pipe.close()
+    return code, ended - started, stage_times(pipe.events, started, ended)
+
+
+def perf_profile(perf, cmd, run_dir, case_dir, out, case_id):
+    """Slice once more under perf and return the functions the CPU time went to, largest first."""
+    data = os.path.join(case_dir, "perf.data")
+    record = [perf, "record", "-e", "cpu-clock", "-F", "999", "-o", data, "--"]
+    code, _, _ = slice_once(cmd, run_dir, os.path.join(out, "logs", f"{case_id}.perf.out"),
+                            os.path.join(case_dir, "status.fifo"), wrapper=record)
+    shutil.rmtree(run_dir, ignore_errors=True)
+    if code != 0 or not os.path.exists(data):
+        if os.path.exists(data):
+            os.remove(data)
+        return {"error": f"perf record ended with {code}; see logs/{case_id}.perf.out"}
+    report = subprocess.run([perf, "report", "-i", data, "--stdio", "--no-children", "--sort", "dso,symbol",
+                             "--percent-limit", "0.2"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20 * 60)
+    os.remove(data)
+    text = report.stdout.decode(errors="replace")
+    with open(os.path.join(out, "perf", case_id + ".txt"), "w") as f:
+        f.write(text)
+    rows = [[float(m.group(1)), m.group(2), m.group(3).strip()] for m in map(PERF_ROW.match, text.split("\n")) if m]
+    return {"functions": rows} if rows else {"error": f"perf report gave no rows (exit {report.returncode})"}
+
+
+def run_case(binary, corpus, case, work, out, repeat, perf):
     case_dir = os.path.join(work, case["id"])
     os.makedirs(case_dir, exist_ok=True)
-    presets = []
-    for kind in ("machine", "process"):
-        preset = dict(corpus[kind], **case.get(kind, {}))
-        presets.append(os.path.join(case_dir, kind + ".json"))
-        with open(presets[-1], "w") as f:
-            json.dump(preset, f, indent=4)
+    settings, filaments = write_presets(corpus, case, case_dir)
     model = make_model(case["model"], work)
+    run_dir = os.path.join(case_dir, "run")
+    pipe_path = os.path.join(case_dir, "status.fifo")
 
     row = {"id": case["id"], "model": case["model"], "runs": [], "status": "ok"}
     for n in range(repeat):
-        run_dir = os.path.join(case_dir, f"run{n}")
-        shutil.rmtree(run_dir, ignore_errors=True)
-        os.makedirs(run_dir)
         log_path = os.path.join(out, "logs", f"{case['id']}.run{n}.log")
-        cmd = [binary, "--datadir", os.path.join(case_dir, "datadir"), "--load-settings", ";".join(presets),
-               *case.get("args", []), "--debug", "3", "--slice", "0", "--outputdir", run_dir, model]
-        started = time.perf_counter()
-        with open(log_path, "wb") as log:
-            try:
-                code = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, timeout=CASE_TIMEOUT_S,
-                                      env=dict(os.environ, ORCA_SOURCE_DATE_EPOCH=SOURCE_DATE_EPOCH)).returncode
-            except subprocess.TimeoutExpired:
-                code = "timeout"
-        run = {"exit": code, "wall_s": round(time.perf_counter() - started, 2), "gcode": {}}
+        cmd = command(binary, case, case_dir, settings, filaments, model, run_dir, log_path, pipe_path)
+        code, wall, stages = slice_once(cmd, run_dir, log_path[:-len(".log")] + ".out", pipe_path)
+        run = {"exit": code, "wall_s": round(wall, 2), "stages": stages, "gcode": {}}
         result_path = os.path.join(run_dir, "result.json")
         if os.path.exists(result_path):
             with open(result_path) as f:
@@ -172,7 +267,6 @@ def run_case(binary, corpus, case, work, out, repeat):
             if n == 0:
                 kept = case["id"] if name == "plate_1.gcode" else f"{case['id']}.{name[:-len('.gcode')]}"
                 shutil.copyfile(os.path.join(run_dir, name), os.path.join(out, "gcode", kept + ".gcode"))
-        run["stages"], run["log_span_s"] = stage_gaps(log_path)
         row["runs"].append(run)
         if code != 0 or not run["gcode"]:
             row["status"] = f"failed (exit {code}, {len(run['gcode'])} G-code files)"
@@ -183,7 +277,17 @@ def run_case(binary, corpus, case, work, out, repeat):
     row["repeatable"] = len(digests) == 1 if len(row["runs"]) > 1 and row["status"] == "ok" else None
     if row["repeatable"] is False:
         row["status"] = "does not repeat"
+    if perf and row["status"] == "ok":
+        cmd = command(binary, case, case_dir, settings, filaments, model, run_dir,
+                      os.path.join(out, "logs", f"{case['id']}.perf.log"), pipe_path)
+        row["perf"] = perf_profile(perf, cmd, run_dir, case_dir, out, case["id"])
     return row
+
+
+def cell(text, width=110):
+    """Text for a Markdown table cell."""
+    text = text if len(text) <= width else text[:width - 1] + "…"
+    return text.replace("|", "\\|")
 
 
 def write_summary(rows, out, binary):
@@ -192,33 +296,70 @@ def write_summary(rows, out, binary):
              f"- commit: `{os.environ.get('GITHUB_SHA', 'unknown')}`",
              f"- cores: {os.cpu_count()}",
              f"- `ORCA_SOURCE_DATE_EPOCH={SOURCE_DATE_EPOCH}`", "",
-             "| case | status | wall s (best) | wall s (all) | G-code MB | digest | repeats |",
-             "|---|---|---|---|---|---|---|"]
+             "| case | status | wall s (best) | wall s (all) | triangles | G-code MB | digest | repeats |",
+             "|---|---|---|---|---|---|---|---|"]
     for row in rows:
         walls = [run["wall_s"] for run in row["runs"]]
-        gcode = row["runs"][0]["gcode"] if row["runs"] else {}
+        first = row["runs"][0] if row["runs"] else {}
+        gcode = first.get("gcode", {})
         size = sum(g["bytes"] for g in gcode.values()) / 1e6
+        triangles = sum(plate.get("triangle_count", 0) for plate in first.get("result", {}).get("sliced_plates", []))
         digest = ", ".join(g["digest"][:12] + (f" ({g['unstable']})" if g["unstable"] else "") for g in gcode.values())
         repeats = {True: "yes", False: "NO", None: "not checked"}[row["repeatable"]]
         lines.append(f"| {row['id']} | {row['status']} | {min(walls, default=0):.1f} | "
-                     f"{', '.join(f'{w:.1f}' for w in walls)} | {size:.1f} | {digest or '-'} | {repeats} |")
-    lines += ["", "## Time between log lines", "",
-              "Each row is a log message and the time until the next log line, summed over the run. "
-              "It is a coarse view: a stage that logs nothing is counted under the line before it.", ""]
+                     f"{', '.join(f'{w:.1f}' for w in walls)} | {triangles or '-'} | {size:.1f} | {digest or '-'} | {repeats} |")
+
+    lines += ["", "## Stages", "",
+              "Wall time from each slicing status to the next, in the fastest run. The CLI only passes on a status "
+              "whose percentage is above the last one, so on a plate with several objects a stage that runs again "
+              "is counted under the stage before it, and everything after the last status is counted under it.", ""]
     for row in rows:
         if not row["runs"]:
             continue
         run = min(row["runs"], key=lambda r: r["wall_s"])
-        lines += [f"### {row['id']} ({run['log_span_s']:.1f} s of log)", "", "| seconds | share | after the message |", "|---|---|---|"]
-        for message, seconds in run["stages"][:14]:
-            share = 100.0 * seconds / run["log_span_s"] if run["log_span_s"] else 0.0
-            if share >= 1.0:
-                lines.append(f"| {seconds:.2f} | {share:.0f}% | `{message}` |")
+        lines += [f"### {row['id']} ({run['wall_s']:.1f} s)", "", "| stage | seconds | share |", "|---|---|---|"]
+        for message, seconds in run["stages"]:
+            lines.append(f"| {cell(message)} | {seconds:.2f} | {100.0 * seconds / max(run['wall_s'], 1e-9):.0f}% |")
         lines.append("")
+
+    if any("perf" in row for row in rows):
+        lines += ["## CPU time per function", "",
+                  "Self time from one more run under `perf record -e cpu-clock`, summed over all threads, so the "
+                  "shares are of CPU time and not of wall time. A function the compiler inlined is counted under "
+                  "its caller. The full lists are in `perf/`.", ""]
+        for row in rows:
+            perf = row.get("perf")
+            if not perf:
+                continue
+            lines += [f"### {row['id']}", ""]
+            if "error" in perf:
+                lines += [perf["error"], ""]
+                continue
+            by_dso = {}
+            for share, dso, _ in perf["functions"]:
+                by_dso[dso] = by_dso.get(dso, 0.0) + share
+            lines += ["By library: " + ", ".join(f"{dso} {share:.0f}%" for dso, share in sorted(by_dso.items(), key=lambda i: -i[1])[:6]),
+                      "", "| share | library | function |", "|---|---|---|"]
+            for share, dso, symbol in perf["functions"][:25]:
+                lines.append(f"| {share:.1f}% | {cell(dso, 40)} | `{cell(symbol)}` |")
+            lines.append("")
+
     with open(os.path.join(out, "summary.md"), "w") as f:
         f.write("\n".join(lines) + "\n")
     with open(os.path.join(out, "summary.json"), "w") as f:
         json.dump(rows, f, indent=1)
+
+
+def usable_perf(perf):
+    """The perf to use, or None when it is not given or does not run here."""
+    if not perf:
+        return None
+    try:
+        subprocess.run([perf, "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    except (OSError, subprocess.CalledProcessError):
+        print(f"{perf} does not run here; slicing without it", flush=True)
+        return None
+    return perf
 
 
 def main():
@@ -229,13 +370,15 @@ def main():
     parser.add_argument("--corpus", default=os.path.join(HERE, "corpus.json"))
     parser.add_argument("--repeat", type=int, default=2, help="runs per case; more than one also checks that the G-code repeats")
     parser.add_argument("--case", action="append", help="run only this case id (may be given more than once)")
+    parser.add_argument("--perf", help="perf binary; slices every case once more under it for the CPU time per function")
     args = parser.parse_args()
 
     with open(args.corpus) as f:
         corpus = json.load(f)
     out = os.path.abspath(args.out)
     work = os.path.abspath(args.work or os.path.join(out, "work"))
-    for folder in ("gcode", "logs"):
+    perf = usable_perf(args.perf)
+    for folder in ("gcode", "logs") + (("perf",) if perf else ()):
         os.makedirs(os.path.join(out, folder), exist_ok=True)
 
     rows = []
@@ -243,7 +386,7 @@ def main():
         if args.case and case["id"] not in args.case:
             continue
         print(f"== {case['id']}", flush=True)
-        row = run_case(os.path.abspath(args.bin), corpus, case, work, out, args.repeat)
+        row = run_case(os.path.abspath(args.bin), corpus, case, work, out, args.repeat, perf)
         print(f"   {row['status']}: {[run['wall_s'] for run in row['runs']]} s", flush=True)
         rows.append(row)
         write_summary(rows, out, args.bin)

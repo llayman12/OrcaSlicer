@@ -140,8 +140,22 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libopengl0 libgl1 libegl1 libgl1-mesa-dri libwebkit2gtk-4.1-0
 
+      # For the CPU time per function. The corpus still runs when perf cannot be had for the runner's kernel.
+      - name: Install perf
+        continue-on-error: true
+        run: |
+          sudo apt-get install -y --no-install-recommends linux-tools-common "linux-tools-$(uname -r)" \
+            || sudo apt-get install -y --no-install-recommends linux-tools-common linux-tools-azure
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          # The perf wrapper only runs the build made for the running kernel; any build will do here.
+          perf=$(perf --version > /dev/null 2>&1 && command -v perf || find /usr/lib -path '*linux*tools*' -name perf -type f | head -n 1)
+          "$perf" --version
+          echo "PERF_BIN=$perf" >> "$GITHUB_ENV"
+
       - name: Slice the corpus
-        run: python3 tools/compute-bench/run_corpus.py --bin "$ORCA_BIN" --out "$RUNNER_TEMP/compute-bench" --work "$RUNNER_TEMP/compute-bench-work"
+        run: |
+          python3 tools/compute-bench/run_corpus.py --bin "$ORCA_BIN" --out "$RUNNER_TEMP/compute-bench" \
+            --work "$RUNNER_TEMP/compute-bench-work" ${PERF_BIN:+--perf "$PERF_BIN"}
 
       - name: Fingerprint the G-code
         if: ${{ !cancelled() }}
