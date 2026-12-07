@@ -141,7 +141,7 @@ Limits of hosted runners:
 
 - No GPU. Phase 2 and later need real hardware. Software Vulkan (lavapipe) on a runner can check parity but not speed.
 - Shared 4-vCPU machines. Wall time varies from run to run by more than the ±2% gate of handoff §3.4. Actions can show byte-identity and rough stage shares. It cannot settle the ±2% question.
-- Workflows on a fork do not run until the owner enables them once in the fork's Actions tab.
+- The corpus presets are standalone JSON files passed with `--load-settings`, as `tests/cli` does. The handoff asks for fixed `.3mf` projects; `--export-3mf` can produce those once the cases are settled.
 
 For a local build later:
 
