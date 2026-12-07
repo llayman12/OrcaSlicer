@@ -46,6 +46,7 @@
 #include "libslic3r/Print.hpp"
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/Compute/Dispatcher.hpp"
 #include "libslic3r/Layer.hpp"
 
 #include "libslic3r/Geometry/Curves.hpp"
@@ -70,10 +71,6 @@ namespace Slic3r {
 
 namespace SeamPlacerImpl {
 
-template<typename T> int sgn(T val) {
-  return int(T(0) < val) - int(val < T(0));
-}
-
 // base function: ((e^(((1)/(x^(2)+1)))-1)/(e-1))
 // checkout e.g. here: https://www.geogebra.org/calculator
 float gauss(float value, float mean_x_coord, float mean_value, float falloff_speed) {
@@ -92,51 +89,6 @@ float compute_angle_penalty(float ccw_angle) {
   return gauss(ccw_angle, 0.0f, 1.0f, 3.0f) +
          1.0f / (2 + std::exp(-ccw_angle));
 }
-
-/// Coordinate frame
-class Frame {
-public:
-  Frame() {
-    mX = Vec3f(1, 0, 0);
-    mY = Vec3f(0, 1, 0);
-    mZ = Vec3f(0, 0, 1);
-  }
-
-  Frame(const Vec3f &x, const Vec3f &y, const Vec3f &z) :
-                                                          mX(x), mY(y), mZ(z) {
-  }
-
-  void set_from_z(const Vec3f &z) {
-    mZ = z.normalized();
-    Vec3f tmpZ = mZ;
-    Vec3f tmpX = (std::abs(tmpZ.x()) > 0.99f) ? Vec3f(0, 1, 0) : Vec3f(1, 0, 0);
-    mY = (tmpZ.cross(tmpX)).normalized();
-    mX = mY.cross(tmpZ);
-  }
-
-  Vec3f to_world(const Vec3f &a) const {
-    return a.x() * mX + a.y() * mY + a.z() * mZ;
-  }
-
-  Vec3f to_local(const Vec3f &a) const {
-    return Vec3f(mX.dot(a), mY.dot(a), mZ.dot(a));
-  }
-
-  const Vec3f& binormal() const {
-    return mX;
-  }
-
-  const Vec3f& tangent() const {
-    return mY;
-  }
-
-  const Vec3f& normal() const {
-    return mZ;
-  }
-
-private:
-  Vec3f mX, mY, mZ;
-};
 
 Vec3f sample_sphere_uniform(const Vec2f &samples) {
   float term1 = 2.0f * float(PI) * samples.x();
@@ -158,80 +110,6 @@ Vec3f sample_power_cosine_hemisphere(const Vec2f &samples, float power) {
   float term3 = sqrt(1.f - term2 * term2);
 
   return Vec3f(cos(term1) * term3, sin(term1) * term3, term2);
-}
-
-// For every sample, the number of its rays that the mesh blocks. A direction is relative to the sample's normal
-// as +Z.
-std::vector<int> count_occluded_rays(const AABBTreeIndirect::Tree<3, float> &raycasting_tree,
-                                     const indexed_triangle_set &triangles,
-                                     const TriangleSetSamples &samples,
-                                     size_t negative_volumes_start_index,
-                                     const std::vector<Vec3f> &directions) {
-  bool model_contains_negative_parts = negative_volumes_start_index < triangles.indices.size();
-
-  std::vector<int> result(samples.positions.size(), 0);
-  tbb::parallel_for(tbb::blocked_range<size_t>(0, result.size()),
-                    [&triangles, &directions, model_contains_negative_parts, negative_volumes_start_index,
-                     &raycasting_tree, &result, &samples](tbb::blocked_range<size_t> r) {
-                      // Maintaining hits memory outside of the loop, so it does not have to be reallocated for each query.
-                      std::vector<igl::Hit<float>> hits;
-                      for (size_t s_idx = r.begin(); s_idx < r.end(); ++s_idx) {
-                        const Vec3f &center = samples.positions[s_idx];
-                        const Vec3f &normal = samples.normals[s_idx];
-
-                        // apply the local direction via Frame struct - the local_dir is with respect to +Z being forward
-                        Frame f;
-                        f.set_from_z(normal);
-
-                        for (const auto &dir : directions) {
-                          Vec3f final_ray_dir = (f.to_world(dir));
-                          if (!model_contains_negative_parts) {
-                            igl::Hit<float> hitpoint;
-                            // FIXME: This AABBTTreeIndirect query will not compile for float ray origin and
-                            // direction.
-                            Vec3d final_ray_dir_d = final_ray_dir.cast<double>();
-                            Vec3d ray_origin_d = (center + normal * 0.01f).cast<double>(); // start above surface.
-                            bool hit = AABBTreeIndirect::intersect_ray_first_hit(triangles.vertices,
-                                                                                 triangles.indices, raycasting_tree, ray_origin_d, final_ray_dir_d, hitpoint);
-                            if (hit && its_face_normal(triangles, hitpoint.id).dot(final_ray_dir) <= 0) {
-                              ++result[s_idx];
-                            }
-                          } else { //TODO improve logic for order based boolean operations - consider order of volumes
-                            bool casting_from_negative_volume = samples.triangle_indices[s_idx]
-                                                                >= negative_volumes_start_index;
-
-                            Vec3d ray_origin_d = (center + normal * 0.01f).cast<double>(); // start above surface.
-                            if (casting_from_negative_volume) { // if casting from negative volume face, invert direction, change start pos
-                              final_ray_dir = -1.0 * final_ray_dir;
-                              ray_origin_d = (center - normal * 0.01f).cast<double>();
-                            }
-                            Vec3d final_ray_dir_d = final_ray_dir.cast<double>();
-                            bool some_hit = AABBTreeIndirect::intersect_ray_all_hits(triangles.vertices,
-                                                                                     triangles.indices, raycasting_tree,
-                                                                                     ray_origin_d, final_ray_dir_d, hits);
-                            if (some_hit) {
-                              int counter = 0;
-                              // NOTE: iterating in reverse, from the last hit for one simple reason: We know the state of the ray at that point;
-                              //  It cannot be inside model, and it cannot be inside negative volume
-                              for (int hit_index = int(hits.size()) - 1; hit_index >= 0; --hit_index) {
-                                Vec3f face_normal = its_face_normal(triangles, hits[hit_index].id);
-                                if (hits[hit_index].id >= int(negative_volumes_start_index)) { //negative volume hit
-                                  counter -= sgn(face_normal.dot(final_ray_dir)); // if volume face aligns with ray dir, we are leaving negative space
-                                                                                               // which in reverse hit analysis means, that we are entering negative space :) and vice versa
-                                } else {
-                                  counter += sgn(face_normal.dot(final_ray_dir));
-                                }
-                              }
-                              if (counter == 0) {
-                                ++result[s_idx];
-                              }
-                            }
-                          }
-                        }
-                      }
-                    });
-
-  return result;
 }
 
 std::vector<float> raycast_visibility(const AABBTreeIndirect::Tree<3, float> &raycasting_tree,
@@ -256,8 +134,8 @@ std::vector<float> raycast_visibility(const AABBTreeIndirect::Tree<3, float> &ra
     }
   }
 
-  const std::vector<int> occluded_rays = count_occluded_rays(raycasting_tree, triangles, samples,
-                                                             negative_volumes_start_index, precomputed_sample_directions);
+  const std::vector<int> occluded_rays = Compute::Dispatcher::global().count_occluded_rays(
+      { triangles, raycasting_tree, negative_volumes_start_index, samples, precomputed_sample_directions });
 
   std::vector<float> result(samples.positions.size());
   constexpr float decrease_step = 1.0f

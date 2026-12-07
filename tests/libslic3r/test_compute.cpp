@@ -1,0 +1,232 @@
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <catch2/catch_message.hpp>
+
+#include <cstddef>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include <admesh/stl.h>
+
+#include "libslic3r/AABBTreeIndirect.hpp"
+#include "libslic3r/Compute/Backend.hpp"
+#include "libslic3r/Compute/Dispatcher.hpp"
+#include "libslic3r/Compute/OccludedRays.hpp"
+#include "libslic3r/Point.hpp"
+#include "libslic3r/TriangleMesh.hpp"
+#include "libslic3r/TriangleSetSampling.hpp"
+
+using namespace Slic3r;
+
+namespace {
+
+// A closed box with outward normals, 10 mm on each side, with its lowest corner at the given point.
+indexed_triangle_set box_at(const Vec3f &corner)
+{
+    indexed_triangle_set box = its_make_cube(10., 10., 10.);
+    for (stl_vertex &vertex : box.vertices)
+        vertex += corner;
+    return box;
+}
+
+// The box every test casts rays at. It spans 0 to 10 in X and Y and 10 to 20 in Z.
+indexed_triangle_set raised_box() { return box_at(Vec3f(0.f, 0.f, 10.f)); }
+
+void add_sample(TriangleSetSamples &samples, const Vec3f &position, const Vec3f &normal, size_t triangle_index = 0)
+{
+    samples.positions.push_back(position);
+    samples.normals.push_back(normal);
+    samples.triangle_indices.push_back(triangle_index);
+}
+
+// One ray per sample, along the sample's normal.
+const std::vector<Vec3f> along_normal{ Vec3f(0.f, 0.f, 1.f) };
+const Vec3f              up(0.f, 0.f, 1.f);
+
+std::vector<int> count_on_cpu(const indexed_triangle_set &mesh, size_t negative_volumes_start_index,
+                              const TriangleSetSamples &samples, const std::vector<Vec3f> &directions)
+{
+    const auto tree = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(mesh.vertices, mesh.indices);
+    return Compute::count_occluded_rays({ mesh, tree, negative_volumes_start_index, samples, directions });
+}
+
+// The raised box and one sample under it, whose one ray the box occludes: the CPU counts 1.
+struct SampleUnderBox
+{
+    indexed_triangle_set             mesh = raised_box();
+    AABBTreeIndirect::Tree<3, float> tree = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(mesh.vertices, mesh.indices);
+    TriangleSetSamples               samples;
+
+    SampleUnderBox() { add_sample(samples, Vec3f(3.f, 6.f, 0.f), up); }
+
+    std::vector<int> count(Compute::Dispatcher &dispatcher) const
+    {
+        return dispatcher.count_occluded_rays({ mesh, tree, mesh.indices.size(), samples, along_normal });
+    }
+};
+
+// A backend that answers every sample with a count the CPU cannot give for one ray, or fails.
+class FakeBackend : public Compute::Backend
+{
+public:
+    enum class Mode { Answers, ReturnsFalse, Throws, AnswersTooManySamples };
+    static constexpr int its_count = 7;
+
+    Mode mode          = Mode::Answers;
+    bool suits_queries = true;
+    int  calls         = 0;
+
+    std::string name() const override { return "fake backend"; }
+    bool        suits(const Compute::OccludedRaysQuery &) const override { return suits_queries; }
+    bool        count_occluded_rays(const Compute::OccludedRaysQuery &query, std::vector<int> &counts) override
+    {
+        ++calls;
+        if (mode == Mode::ReturnsFalse)
+            return false;
+        if (mode == Mode::Throws)
+            throw std::runtime_error("the device is lost");
+        counts.assign(query.samples.positions.size() + (mode == Mode::AnswersTooManySamples ? 1 : 0), its_count);
+        return true;
+    }
+};
+
+} // namespace
+
+TEST_CASE("A ray that reaches no triangle is not occluded", "[Compute]")
+{
+    TriangleSetSamples samples;
+    add_sample(samples, Vec3f(3.f, 6.f, 25.f), up); // above the box
+
+    CHECK(count_on_cpu(raised_box(), raised_box().indices.size(), samples, along_normal) == std::vector<int>{ 0 });
+}
+
+TEST_CASE("A ray is occluded by a triangle that faces it and not by one that faces away", "[Compute]")
+{
+    TriangleSetSamples samples;
+    add_sample(samples, Vec3f(3.f, 6.f, 0.f), up);  // under the box: the ray reaches its bottom from outside
+    add_sample(samples, Vec3f(3.f, 6.f, 15.f), up); // in the box: the ray reaches its top from inside
+
+    CHECK(count_on_cpu(raised_box(), raised_box().indices.size(), samples, along_normal) == std::vector<int>{ 1, 0 });
+}
+
+TEST_CASE("Every sample casts each direction relative to its own normal", "[Compute]")
+{
+    // Along the normal, across it, and 37 degrees off it.
+    const std::vector<Vec3f> directions{ Vec3f(0.f, 0.f, 1.f), Vec3f(1.f, 0.f, 0.f), Vec3f(0.6f, 0.f, 0.8f) };
+    TriangleSetSamples       samples;
+    // 10 mm under the box, 3 mm from its side: the tilted ray passes the box.
+    add_sample(samples, Vec3f(3.f, 6.f, 0.f), up);
+    // 5 mm beside the box, facing it: the tilted ray still reaches that side.
+    add_sample(samples, Vec3f(-5.f, 3.f, 16.f), Vec3f(1.f, 0.f, 0.f));
+
+    CHECK(count_on_cpu(raised_box(), raised_box().indices.size(), samples, directions) == std::vector<int>{ 1, 2 });
+}
+
+TEST_CASE("With negative volumes a ray through a closed volume is occluded and a ray leaving the volume it starts in is not", "[Compute]")
+{
+    indexed_triangle_set mesh                         = raised_box();
+    const size_t         negative_volumes_start_index = mesh.indices.size();
+    its_merge(mesh, box_at(Vec3f(100.f, 0.f, 10.f))); // the negative volume, away from the box
+
+    TriangleSetSamples samples;
+    add_sample(samples, Vec3f(3.f, 6.f, 0.f), up);    // under the box
+    add_sample(samples, Vec3f(103.f, 6.f, 15.f), up); // in the negative volume
+
+    CHECK(count_on_cpu(mesh, negative_volumes_start_index, samples, along_normal) == std::vector<int>{ 1, 0 });
+}
+
+TEST_CASE("A sample on a negative volume casts its rays against its normal", "[Compute]")
+{
+    indexed_triangle_set mesh                         = raised_box();
+    const size_t         negative_volumes_start_index = mesh.indices.size();
+    its_merge(mesh, box_at(Vec3f(100.f, 0.f, 10.f)));
+
+    // Both samples are under the box and face it. The one on a triangle of the negative volume casts downwards,
+    // where there is nothing.
+    TriangleSetSamples samples;
+    add_sample(samples, Vec3f(3.f, 6.f, 0.f), up, 0);
+    add_sample(samples, Vec3f(3.f, 6.f, 0.f), up, negative_volumes_start_index);
+
+    CHECK(count_on_cpu(mesh, negative_volumes_start_index, samples, along_normal) == std::vector<int>{ 1, 0 });
+}
+
+TEST_CASE("The dispatcher of the slicing pipeline starts without a backend", "[Compute]")
+{
+    CHECK(Compute::Dispatcher::global().usable_backend() == nullptr);
+}
+
+TEST_CASE("The dispatcher returns the counts of a backend that succeeds", "[Compute]")
+{
+    const SampleUnderBox scene;
+    const auto           backend = std::make_shared<FakeBackend>();
+    Compute::Dispatcher  dispatcher;
+    dispatcher.set_backend(backend);
+
+    CHECK(scene.count(dispatcher) == std::vector<int>{ FakeBackend::its_count });
+    CHECK(backend->calls == 1);
+}
+
+TEST_CASE("The dispatcher runs an op on the CPU when the backend fails at it", "[Compute]")
+{
+    const FakeBackend::Mode failure = GENERATE(FakeBackend::Mode::ReturnsFalse, FakeBackend::Mode::Throws,
+                                               FakeBackend::Mode::AnswersTooManySamples);
+    INFO("failure mode " << int(failure));
+
+    const SampleUnderBox scene;
+    const auto           backend = std::make_shared<FakeBackend>();
+    backend->mode = failure;
+    Compute::Dispatcher dispatcher;
+    dispatcher.set_backend(backend);
+
+    CHECK(scene.count(dispatcher) == std::vector<int>{ 1 });
+    CHECK(backend->calls == 1);
+}
+
+TEST_CASE("The dispatcher stops trying a backend that keeps failing, until it is set again", "[Compute]")
+{
+    const SampleUnderBox scene;
+    const auto           backend = std::make_shared<FakeBackend>();
+    backend->mode = FakeBackend::Mode::ReturnsFalse;
+    Compute::Dispatcher dispatcher;
+    dispatcher.set_backend(backend);
+
+    for (int op = 0; op < Compute::Dispatcher::max_backend_failures + 2; ++op)
+        scene.count(dispatcher);
+    CHECK(backend->calls == Compute::Dispatcher::max_backend_failures);
+    CHECK(dispatcher.usable_backend() == nullptr);
+
+    backend->mode = FakeBackend::Mode::Answers;
+    dispatcher.set_backend(backend);
+    CHECK(scene.count(dispatcher) == std::vector<int>{ FakeBackend::its_count });
+}
+
+TEST_CASE("The dispatcher never runs the backend under CpuOnly", "[Compute]")
+{
+    const SampleUnderBox scene;
+    const auto           backend = std::make_shared<FakeBackend>();
+    Compute::Dispatcher  dispatcher;
+    dispatcher.set_backend(backend);
+    dispatcher.set_preference(Compute::Preference::CpuOnly);
+
+    CHECK(scene.count(dispatcher) == std::vector<int>{ 1 });
+    CHECK(backend->calls == 0);
+}
+
+TEST_CASE("The dispatcher leaves a query that does not suit the backend to the CPU under Auto, not under GpuPreferred", "[Compute]")
+{
+    const SampleUnderBox scene;
+    const auto           backend = std::make_shared<FakeBackend>();
+    backend->suits_queries = false;
+    Compute::Dispatcher dispatcher;
+    dispatcher.set_backend(backend);
+
+    CHECK(dispatcher.preference() == Compute::Preference::Auto);
+    CHECK(scene.count(dispatcher) == std::vector<int>{ 1 });
+    CHECK(backend->calls == 0);
+
+    dispatcher.set_preference(Compute::Preference::GpuPreferred);
+    CHECK(scene.count(dispatcher) == std::vector<int>{ FakeBackend::its_count });
+    CHECK(backend->calls == 1);
+}

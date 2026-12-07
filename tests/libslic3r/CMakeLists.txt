@@ -29,6 +29,7 @@ add_executable(${_TEST_NAME}_tests
     test_calib.cpp
     test_clipper_offset.cpp
     test_clipper_utils.cpp
+    test_compute.cpp
     test_cut_connectors.cpp
     test_cut.cpp
     test_config.cpp

@@ -111,6 +111,11 @@ set(lisbslic3r_sources
     Color.cpp
     Color.hpp
     CommonDefs.hpp
+    Compute/Backend.hpp
+    Compute/Dispatcher.cpp
+    Compute/Dispatcher.hpp
+    Compute/OccludedRays.cpp
+    Compute/OccludedRays.hpp
     Config.cpp
     Config.hpp
     ConnectedBodies.cpp
