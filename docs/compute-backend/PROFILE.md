@@ -132,4 +132,22 @@ No case uses them, and upstream's fingerprint tool treats fuzzy skin as output t
 - **Real models.** The sculpture is a generated shape and the support case is the Stanford bunny. A scanned sculpture and a figurine with a real support load may shift the shares. The licence of each has to be checked first.
 - **Wall share of the ray cast.** The profile gives its CPU share. Its wall share needs time-resolved samples or a timer around `raycast_visibility`.
 - **Other machines.** One 4-vCPU x86_64 Linux runner. No macOS, no Windows, no machine with many cores.
-- **The ±2% CPU regression gate.** Hosted runners are too noisy to measure it.
+- **A hard ±2% CPU regression gate.** The section below compares one run with one run. Wall time on hosted runners moved by a third between two earlier runs of the same binary, so a gate needs repeated runs, or a machine of our own.
+
+## The compute layer against the baseline
+
+Run [47939554602](https://github.com/llayman12/OrcaSlicer/actions/runs/47939554602) built `9f8d15cdd`, where the seam placer's ray cast goes through `Compute::Dispatcher` and no backend is set. The fingerprint of every case equals the baseline's, and the 4,867 unit tests the build runs pass.
+
+CPU time is the seconds of CPU `perf` sampled over one slice, and wall time is the best of two runs. The two baseline columns are two runs of the same baseline binary, to show what the runner alone changes:
+
+| Case | CPU s, baseline (run 47932573668) | CPU s, baseline (run 47934017791) | CPU s, compute layer | Change from the second baseline | Wall s, baseline | Wall s, compute layer |
+|---|---:|---:|---:|---:|---:|---:|
+| `benchy` | 5.42 | 5.41 | 5.37 | -0.7% | 1.77 | 1.77 |
+| `bunny_tree_support` | 32.15 | 32.01 | 31.94 | -0.2% | 8.95 | 8.95 |
+| `blob_2m_triangles` | 15.62 | 15.57 | 15.41 | -1.0% | 6.74 | 6.69 |
+| `box_gyroid` | 6.85 | 6.77 | 6.78 | +0.1% | 3.42 | 3.42 |
+| `box_gyroid_optimized` | 13.69 | 13.67 | 13.64 | -0.2% | 5.13 | 5.08 |
+| `plate_64_cubes` | 130.92 | 129.58 | 129.46 | -0.1% | 36.21 | 36.11 |
+| `orcasliced_3_filaments` | 29.59 | 29.24 | 29.25 | 0.0% | 8.59 | 8.59 |
+
+Every case is within 1% of the baseline, which is also how far the two baseline runs are apart (up to 1.2%). The share of the ray cast is unchanged, 79.8% against 80.0% on the cube plate.
