@@ -44,8 +44,32 @@ import gcode_fingerprint  # noqa: E402
 SOURCE_DATE_EPOCH = "1000000000"
 CASE_TIMEOUT_S = 45 * 60
 BEFORE_FIRST_STATUS = "(loading and arranging)"
-# "    12.34%  orca-slicer  [.] Slic3r::slice_facet(...)", from perf report --sort dso,symbol.
+# "12.34%<tab>orca-slicer<tab>[.] Slic3r::slice_facet(...)", from perf report.
 PERF_ROW = re.compile(r"^\s*([\d.]+)%\s+(\S+)\s+\[.\]\s+(.*)$")
+PERF_EVENT_COUNT = re.compile(r"^# Event count \(approx\.\): (\d+)", re.MULTILINE)
+# What the CPU time went to: the first pattern found in "library symbol" names the group.
+# It is self time, so a helper that was not inlined (an allocation, a sort) counts under its
+# own group and not under the code that called it.
+PERF_GROUPS = [
+    ("Mesh slicing: triangle-plane intersection", r"slice_make_lines|slice_facet"),
+    ("Mesh slicing: chaining and topology", r"chain_lines|chain_open_polylines|make_loops|make_expolygons|EdgeToFace|face_edge_ids|create_face_neighbors|IntersectionLine"),
+    ("Path simplification (Douglas-Peucker)", r"douglas_peucker"),
+    ("Ray casts on the mesh (seam visibility)", r"AABBTreeIndirect::(detail::)?intersect_(ray|triangle)|AABBTreeIndirect::detail::ray_box"),
+    ("Seam placement, other", r"SeamPlacer|SeamContour|visit_nearby_points"),
+    ("Gyroid field and marching squares", r"marchsq|Gyroid|TPMS"),
+    ("Tree and normal support", r"TreeSupport|TreeModelVolumes|Support"),
+    # Clipper2 keeps its scanlines in a std::priority_queue<int64_t>.
+    ("Clipper2 (polygon clipping, offsetting)", r"Clipper2Lib::|ClipperLib::|std::priority_queue<long,"),
+    ("Voronoi diagram and Arachne walls", r"boost::polygon::|Arachne::|CGAL::|ParabolicTangent"),
+    ("G-code export and post-processing", r"Slic3r::GCode|CoolingBuffer|fast_float|atof_decimal_point|Slic3r::Extruder|ExclusionVolumePathChecker|std::to_chars|__printf|vsnprintf"),
+    ("Infill, other", r"Slic3r::Fill|mark_boundary_segments|Slic3r::Layer::make_fills|infill"),
+    ("Mesh load, repair and simplification", r"Slic3r::its_|\bstl_|HashTableEdges|\bqh_|TriangleMesh|TriangleSelector|coplanar_edges|draco::"),
+    ("libm (sin, cos and other math calls)", r"^libm\."),
+    ("Allocation and memory copies", r"malloc|cfree|\bfree\b|rml::|scalable_|operator new|operator delete|calloc|realloc|__mem(cpy|move|set)|mem(cpy|move|set)"),
+    ("TBB scheduler", r"tbb::detail::r1::"),
+    ("Kernel", r"^\[kernel"),
+]
+PERF_OTHER = "Other"
 
 
 def write_stl(path, triangles, count):
@@ -230,14 +254,29 @@ def perf_profile(perf, cmd, run_dir, case_dir, out, case_id):
         if os.path.exists(data):
             os.remove(data)
         return {"error": f"perf record ended with {code}; see logs/{case_id}.perf.out"}
-    report = subprocess.run([perf, "report", "-i", data, "--stdio", "--no-children", "--sort", "dso,symbol",
-                             "--percent-limit", "0.2"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20 * 60)
+    base = [perf, "report", "-i", data, "--stdio", "--no-children", "--sort", "dso,symbol"]
+    # Tab-separated, or perf pads every row to the width of the longest symbol. The second form is for a
+    # perf that does not take the first: padded, with two more columns after the symbol.
+    for more in (["--fields", "overhead,dso,symbol", "--field-separator", "\t"], ["--percent-limit", "0.05"]):
+        report = subprocess.run(base + more, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20 * 60)
+        text = report.stdout.decode(errors="replace")
+        rows = [[float(m.group(1)), m.group(2), re.sub(r"\s+-\s+-$", "", m.group(3).strip())]
+                for m in map(PERF_ROW.match, text.split("\n")) if m]
+        if rows:
+            break
     os.remove(data)
-    text = report.stdout.decode(errors="replace")
     with open(os.path.join(out, "perf", case_id + ".txt"), "w") as f:
-        f.write(text)
-    rows = [[float(m.group(1)), m.group(2), m.group(3).strip()] for m in map(PERF_ROW.match, text.split("\n")) if m]
-    return {"functions": rows} if rows else {"error": f"perf report gave no rows (exit {report.returncode})"}
+        f.write(text if rows else text + report.stderr.decode(errors="replace"))
+    if not rows:
+        return {"error": f"perf report gave no rows (exit {report.returncode}); see perf/{case_id}.txt"}
+    groups = dict.fromkeys([name for name, _ in PERF_GROUPS] + [PERF_OTHER], 0.0)
+    for share, dso, symbol in rows:
+        groups[next((name for name, pattern in PERF_GROUPS if re.search(pattern, f"{dso} {symbol}")), PERF_OTHER)] += share
+    count = PERF_EVENT_COUNT.search(text)
+    # cpu-clock counts nanoseconds. The saved file has every function; the summary needs only the head.
+    return {"cpu_s": round(int(count.group(1)) / 1e9, 2) if count else None,
+            "groups": {name: round(share, 2) for name, share in groups.items()},
+            "functions": [row for row in rows if row[0] >= 0.5]}
 
 
 def run_case(binary, corpus, case, work, out, repeat, perf):
@@ -322,25 +361,25 @@ def write_summary(rows, out, binary):
             lines.append(f"| {cell(message)} | {seconds:.2f} | {100.0 * seconds / max(run['wall_s'], 1e-9):.0f}% |")
         lines.append("")
 
-    if any("perf" in row for row in rows):
-        lines += ["## CPU time per function", "",
-                  "Self time from one more run under `perf record -e cpu-clock`, summed over all threads, so the "
-                  "shares are of CPU time and not of wall time. A function the compiler inlined is counted under "
-                  "its caller. The full lists are in `perf/`.", ""]
-        for row in rows:
-            perf = row.get("perf")
-            if not perf:
-                continue
-            lines += [f"### {row['id']}", ""]
-            if "error" in perf:
-                lines += [perf["error"], ""]
-                continue
-            by_dso = {}
-            for share, dso, _ in perf["functions"]:
-                by_dso[dso] = by_dso.get(dso, 0.0) + share
-            lines += ["By library: " + ", ".join(f"{dso} {share:.0f}%" for dso, share in sorted(by_dso.items(), key=lambda i: -i[1])[:6]),
-                      "", "| share | library | function |", "|---|---|---|"]
-            for share, dso, symbol in perf["functions"][:25]:
+    profiled = [row for row in rows if "groups" in row.get("perf", {})]
+    for row in rows:
+        if "error" in row.get("perf", {}):
+            lines += [f"perf did not profile {row['id']}: {row['perf']['error']}", ""]
+    if profiled:
+        lines += ["## CPU time by subsystem", "",
+                  "Self time from one more run under `perf record -e cpu-clock`, in percent of the samples of all "
+                  "threads, so the shares are of CPU time and not of wall time. Functions are grouped by name. A "
+                  "function the compiler inlined counts under its caller, and a helper it did not inline (an "
+                  "allocation, a sort) counts under its own group. The full lists are in `perf/`.", "",
+                  "| subsystem | " + " | ".join(row["id"] for row in profiled) + " |",
+                  "|---|" + "---|" * len(profiled)]
+        for name in [name for name, _ in PERF_GROUPS] + [PERF_OTHER]:
+            lines.append(f"| {name} | " + " | ".join(f"{row['perf']['groups'][name]:.1f}" for row in profiled) + " |")
+        lines.append("| CPU seconds | " + " | ".join(f"{row['perf']['cpu_s'] or 0:.1f}" for row in profiled) + " |")
+        lines += ["", "## Functions with the most CPU time", ""]
+        for row in profiled:
+            lines += [f"### {row['id']}", "", "| share | library | function |", "|---|---|---|"]
+            for share, dso, symbol in row["perf"]["functions"][:15]:
                 lines.append(f"| {share:.1f}% | {cell(dso, 40)} | `{cell(symbol)}` |")
             lines.append("")
 

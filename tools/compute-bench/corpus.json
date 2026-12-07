@@ -44,8 +44,8 @@
         {
             "id": "plate_64_cubes",
             "model": "resources/handy_models/OrcaCube_v2.drc",
-            "slice": 1,
-            "args": ["--arrange", "1", "--repetitions", "64"]
+            "filaments": [{}],
+            "args": ["--arrange", "1", "--clone-objects", "64"]
         },
         {
             "id": "orcasliced_3_filaments",
