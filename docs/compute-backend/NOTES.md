@@ -107,20 +107,26 @@ Read from the code. None of this has been run.
 | `--outputdir DIR` | Where exported files go. | `PrintConfig.cpp:13468` |
 | `--export-3mf FILE` | Write the sliced project. | `PrintConfig.cpp:13021` |
 | `--export-statistics` | Write `plate_N.statistics.json` next to the G-code. | `PrintConfig.cpp:13474` |
-| `--debug LEVEL` | 0 fatal to 5 trace. Default 1. | `PrintConfig.cpp:13481` |
-| `--logfile FILE` | Send the log to a file. | `PrintConfig.cpp:13488` |
+| `--debug LEVEL` | 0 fatal to 5 trace. Default 1, but a `dev`, `alpha` or `beta` build raises 0 and 1 to `info` (`src/libslic3r/utils.cpp:186-193`). | `PrintConfig.cpp:13481` |
+| `--logfile FILE` | Send the log to a file. Needed to see any log at all: see below. | `PrintConfig.cpp:13488` |
+| `--pipe FIFO` | Write one JSON status line per slicing stage to a FIFO. | `PrintConfig.cpp:13175` |
+| `--arrange N` | 0 off, 1 on, other values auto. | `PrintConfig.cpp:13220` |
+| `--repetitions N` | Copies of the model. Refused with `--slice 0`; it needs a plate number (`src/OrcaSlicer.cpp:5043-5047`). | `PrintConfig.cpp:13227` |
 | `--load-settings`, `--load-filaments` | Override the project's presets. | `PrintConfig.cpp:13359`, `:13365` |
 
 - G-code is written as `<outputdir>/plate_<N>.gcode`. `src/OrcaSlicer.cpp:7288`.
 - The CLI writes `<outputdir>/result.json` with `prepare_time`, `export_time` and, per plate, `sliced_time` and `sliced_time_with_cache`. `OrcaSlicer.cpp:553-583`. The comment at `:529` says it is written on Linux only.
+- The CLI prints no log to the console. Every CLI option is given its default (`OrcaSlicer.cpp:8333-8335`), so the `logfile` option always exists and `set_logging_file()` is always called (`:1599-1602`). With no `--logfile` that adds a Boost file sink with an empty name, which replaces Boost's default console sink and writes to a file Boost names in the working folder.
+- That file sink has no format (`utils.cpp:201-204`), so CLI log lines carry no time. The timestamped format is the GUI's sink, `set_log_path_and_level()` (`utils.cpp:500-554`), which only `GUI_App.cpp:2819` and `:2821` call.
+- `--pipe` gives the stage boundaries instead. The CLI writes each slicing status to the FIFO as it happens (`OrcaSlicer.cpp:315-343`, `:1695-1705`, `:7162-7163`), and a reader can stamp the lines. A status is only passed on when its percentage is above the last one (`:381-385`), so stages that repeat per object are seen once.
 - No thread-count flag was found in `OrcaSlicer.cpp`, `Thread.cpp` or the CLI definitions. The search was a grep for a few names, so this is not settled.
 - `tests/cli/` has shell tests that drive the built binary. They show the invocation style the project uses.
 
 ## Profiling options already in the tree
 
 - `SLIC3R_PROFILE` CMake option (`CMakeLists.txt:116`) links the Shiny profiler from `deps_src/Shiny`. Only a few functions are instrumented: `GCodeReader.cpp:56`, `:137`, `GCode.cpp:3417`, and `ClipperUtils.cpp:40-45` behind a second define, `CLIPPER_UTILS_PROFILE`. It would need more `PROFILE_FUNC()` sites to give a per-stage table.
-- Log lines carry timestamps to the microsecond (`src/libslic3r/utils.cpp:524`, `:542`), and the pipeline logs each stage at `info` or `debug`: "Slicing volumes..." (`PrintObjectSlice.cpp:1349`), "Generating walls..." (`PrintObject.cpp:550`), "Preparing fill surfaces..." (`:675`), "Filling layers in parallel - start/end" (`:843`, `:854`), "Detecting solid surfaces..." (`:1991`), "Discovering vertical shells..." (`:2560`), "Slicing process finished." (`Print.cpp:4245`). Running with `--debug 4` and differencing timestamps gives a coarse per-stage table with no code change.
-- `perf record` on a `RelWithDebInfo` build (`build_linux.sh -e`) gives function-level attribution with no code change.
+- The slicing status gives the pipeline's own stage list with no code change: "Slicing mesh" at 5% (`PrintObjectSlice.cpp:898`), "Generating walls" 15% (`PrintObject.cpp:549`), "Generating infill regions" 25% (`:651`), "Generating infill toolpath" 35% (`:841`), "Generating support" 50-70% (`:1026`, `Support/TreeSupport.cpp:1916-1952`), "Generating skirt & brim" 70% (`Print.cpp:3923`), "Optimizing toolpath" 75% (`PrintObject.cpp:1088`) and G-code export at 80% (`Print.cpp:4274`). `tools/compute-bench/run_corpus.py` times these through `--pipe`. An earlier version of this note said the log lines carry times; that is true of the GUI's log only.
+- `perf record` gives function-level attribution with no code change. The CI AppImage is a Release build, so inlined functions are counted under their callers; a `RelWithDebInfo` build (`build_linux.sh -e`) would separate them.
 - Tracy is not in the tree. Adding it is a new third-party dependency, which needs the owner's approval under handoff §10. The two options above should come first.
 
 ## Build
@@ -133,7 +139,7 @@ What upstream's CI gives us, all reused and none of it changed:
 - The Linux build is `./build_linux.sh -istrlLP` with Clang and lld (`build_orca.yml:791-804`). It passes `-DSLIC3R_GLIBCXX_ASSERTIONS=ON`, so the binary has libstdc++ assertions on. The nightly AppImage is this same artifact, so it is what Linux users run, but it is slower than a plain Release build.
 - The AppImage is uploaded as `OrcaSlicer_Linux_ubuntu_2404_V<version>`. `mcp_sweep.yml` shows how to run it on a clean runner: extract it, run `squashfs-root/AppRun`, and install `libopengl0 libgl1 libegl1 libgl1-mesa-dri libwebkit2gtk-4.1-0`.
 - The Linux build also runs upstream's external regression tests from `OrcaSlicer/orca-test-repo` (`build_orca.yml:838-846`). Every build of our branch gets that check for free.
-- `ORCA_SOURCE_DATE_EPOCH` fixes the clock and the `random()` seed of custom G-code, so two slices of the same input repeat (`src/libslic3r/SourceDateEpoch.hpp`, used at `build_all.yml:297`).
+- `ORCA_SOURCE_DATE_EPOCH` fixes the clock and the `random()` seed of custom G-code (`src/libslic3r/SourceDateEpoch.hpp`, used at `build_all.yml:297`). It does not fix the "generated by ... on <date>" header line, so the raw SHA-256 of two slices still differs and the fingerprint below is the comparison to use.
 - `scripts/gcode_fingerprint.py` hashes G-code after dropping the lines that change without the print changing: the "generated by" timestamp, the config block, and object label ids. `compare` lists the slices that differ between two runs. This is the Phase 1 G-code diff harness, already written and already trusted by reviewers.
 - That script marks fuzzy skin and random infill rotation as output that "cannot repeat yet". Fuzzy skin is therefore not deterministic on CPU today, and the byte-identity gate cannot apply to stage E.
 
