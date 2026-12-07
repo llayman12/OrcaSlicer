@@ -167,4 +167,10 @@ For a local build later:
 | `OrcaBadge.3mf` | 817 KB | project file |
 | `Orca_stringhell.drc`, `OrcaToleranceTest.drc`, `ksr_fdmtest_v4.drc`, `Voron_Design_Cube_v7.drc`, `OrcaCube_v2.drc`, `calicat.drc`, `OrcaPlug_v2.drc` | 6 KB to 95 KB | small parts for the 50+ part plate |
 
-Still to source, with a licence check for each: a sculpture of 2M triangles or more, a tree-support-heavy figurine, and a multi-material 3MF. The large Gyroid part can be a plain box with Gyroid infill. Whether these `.drc` files are multi-material was not checked.
+The corpus in `tools/compute-bench/corpus.json` fills every slot of handoff §9 from these files and from shapes the harness generates:
+
+- `OrcaSliced.3mf` is the multi-material case. It holds three objects whose parts use extruders 1 to 3, and no settings. The objects sit on top of each other, so the CLI reports a path conflict (`-101`) unless it is run with `--arrange 1`.
+- The 2M-triangle model and the Gyroid box are generated, and the 50+ part plate is `OrcaCube_v2.drc` with `--clone-objects 64`. `--repetitions` does not work for a mesh file: the CLI resets the plate number to 0 for anything that is not a 3MF project (`src/OrcaSlicer.cpp:2103-2107`).
+- The bunny with tree supports stands in for the support-heavy figurine.
+
+Still to source, with a licence check for each: a scanned sculpture of 2M triangles or more, and a figurine that needs heavy tree support. `docs/compute-backend/PROFILE.md` has the baseline measured on the corpus as it is.
