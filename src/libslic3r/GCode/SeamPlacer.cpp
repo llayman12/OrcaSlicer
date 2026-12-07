@@ -160,53 +160,30 @@ Vec3f sample_power_cosine_hemisphere(const Vec2f &samples, float power) {
   return Vec3f(cos(term1) * term3, sin(term1) * term3, term2);
 }
 
-std::vector<float> raycast_visibility(const AABBTreeIndirect::Tree<3, float> &raycasting_tree,
-                                      const indexed_triangle_set &triangles,
-                                      const TriangleSetSamples &samples,
-                                      size_t negative_volumes_start_index,
-                                      SeamPosition seam_position = spAligned) {
-  BOOST_LOG_TRIVIAL(debug)
-      << "SeamPlacer: raycast visibility of " << samples.positions.size() << " samples over " << triangles.indices.size()
-      << " triangles: end";
-
-  //prepare uniform samples of a hemisphere
-  float step_size = 1.0f / SeamPlacer::sqr_rays_per_sample_point;
-  std::vector<Vec3f> precomputed_sample_directions(
-      SeamPlacer::sqr_rays_per_sample_point * SeamPlacer::sqr_rays_per_sample_point);
-  for (size_t x_idx = 0; x_idx < SeamPlacer::sqr_rays_per_sample_point; ++x_idx) {
-    float sample_x = x_idx * step_size + step_size / 2.0;
-    for (size_t y_idx = 0; y_idx < SeamPlacer::sqr_rays_per_sample_point; ++y_idx) {
-      size_t dir_index = x_idx * SeamPlacer::sqr_rays_per_sample_point + y_idx;
-      float sample_y = y_idx * step_size + step_size / 2.0;
-      precomputed_sample_directions[dir_index] = sample_hemisphere_uniform( { sample_x, sample_y });
-    }
-  }
-
+// For every sample, the number of its rays that the mesh blocks. A direction is relative to the sample's normal
+// as +Z.
+std::vector<int> count_occluded_rays(const AABBTreeIndirect::Tree<3, float> &raycasting_tree,
+                                     const indexed_triangle_set &triangles,
+                                     const TriangleSetSamples &samples,
+                                     size_t negative_volumes_start_index,
+                                     const std::vector<Vec3f> &directions) {
   bool model_contains_negative_parts = negative_volumes_start_index < triangles.indices.size();
 
-  std::vector<float> result(samples.positions.size());
+  std::vector<int> result(samples.positions.size(), 0);
   tbb::parallel_for(tbb::blocked_range<size_t>(0, result.size()),
-                    [&triangles, &precomputed_sample_directions, model_contains_negative_parts, negative_volumes_start_index,
-                     &raycasting_tree, &result, &samples, seam_position](tbb::blocked_range<size_t> r) {
+                    [&triangles, &directions, model_contains_negative_parts, negative_volumes_start_index,
+                     &raycasting_tree, &result, &samples](tbb::blocked_range<size_t> r) {
                       // Maintaining hits memory outside of the loop, so it does not have to be reallocated for each query.
                       std::vector<igl::Hit<float>> hits;
                       for (size_t s_idx = r.begin(); s_idx < r.end(); ++s_idx) {
-                        result[s_idx] = 1.0f;
-                        constexpr float decrease_step = 1.0f
-                                                        / (SeamPlacer::sqr_rays_per_sample_point * SeamPlacer::sqr_rays_per_sample_point);
-
                         const Vec3f &center = samples.positions[s_idx];
                         const Vec3f &normal = samples.normals[s_idx];
-                        if (seam_position == spAlignedBack) {
-                            const float front_adjustment = std::clamp((normal.dot(Vec3f(0.0f, -1.0f, 0.0f)) + 1.2f) * 0.5f, 0.0f, 1.0f);
-                            result[s_idx] += front_adjustment;
-                        }
 
                         // apply the local direction via Frame struct - the local_dir is with respect to +Z being forward
                         Frame f;
                         f.set_from_z(normal);
 
-                        for (const auto &dir : precomputed_sample_directions) {
+                        for (const auto &dir : directions) {
                           Vec3f final_ray_dir = (f.to_world(dir));
                           if (!model_contains_negative_parts) {
                             igl::Hit<float> hitpoint;
@@ -217,7 +194,7 @@ std::vector<float> raycast_visibility(const AABBTreeIndirect::Tree<3, float> &ra
                             bool hit = AABBTreeIndirect::intersect_ray_first_hit(triangles.vertices,
                                                                                  triangles.indices, raycasting_tree, ray_origin_d, final_ray_dir_d, hitpoint);
                             if (hit && its_face_normal(triangles, hitpoint.id).dot(final_ray_dir) <= 0) {
-                              result[s_idx] -= decrease_step;
+                              ++result[s_idx];
                             }
                           } else { //TODO improve logic for order based boolean operations - consider order of volumes
                             bool casting_from_negative_volume = samples.triangle_indices[s_idx]
@@ -246,13 +223,56 @@ std::vector<float> raycast_visibility(const AABBTreeIndirect::Tree<3, float> &ra
                                 }
                               }
                               if (counter == 0) {
-                                result[s_idx] -= decrease_step;
+                                ++result[s_idx];
                               }
                             }
                           }
                         }
                       }
                     });
+
+  return result;
+}
+
+std::vector<float> raycast_visibility(const AABBTreeIndirect::Tree<3, float> &raycasting_tree,
+                                      const indexed_triangle_set &triangles,
+                                      const TriangleSetSamples &samples,
+                                      size_t negative_volumes_start_index,
+                                      SeamPosition seam_position = spAligned) {
+  BOOST_LOG_TRIVIAL(debug)
+      << "SeamPlacer: raycast visibility of " << samples.positions.size() << " samples over " << triangles.indices.size()
+      << " triangles: end";
+
+  //prepare uniform samples of a hemisphere
+  float step_size = 1.0f / SeamPlacer::sqr_rays_per_sample_point;
+  std::vector<Vec3f> precomputed_sample_directions(
+      SeamPlacer::sqr_rays_per_sample_point * SeamPlacer::sqr_rays_per_sample_point);
+  for (size_t x_idx = 0; x_idx < SeamPlacer::sqr_rays_per_sample_point; ++x_idx) {
+    float sample_x = x_idx * step_size + step_size / 2.0;
+    for (size_t y_idx = 0; y_idx < SeamPlacer::sqr_rays_per_sample_point; ++y_idx) {
+      size_t dir_index = x_idx * SeamPlacer::sqr_rays_per_sample_point + y_idx;
+      float sample_y = y_idx * step_size + step_size / 2.0;
+      precomputed_sample_directions[dir_index] = sample_hemisphere_uniform( { sample_x, sample_y });
+    }
+  }
+
+  const std::vector<int> occluded_rays = count_occluded_rays(raycasting_tree, triangles, samples,
+                                                             negative_volumes_start_index, precomputed_sample_directions);
+
+  std::vector<float> result(samples.positions.size());
+  constexpr float decrease_step = 1.0f
+                                  / (SeamPlacer::sqr_rays_per_sample_point * SeamPlacer::sqr_rays_per_sample_point);
+  for (size_t s_idx = 0; s_idx < result.size(); ++s_idx) {
+    result[s_idx] = 1.0f;
+    if (seam_position == spAlignedBack) {
+      const Vec3f &normal = samples.normals[s_idx];
+      const float front_adjustment = std::clamp((normal.dot(Vec3f(0.0f, -1.0f, 0.0f)) + 1.2f) * 0.5f, 0.0f, 1.0f);
+      result[s_idx] += front_adjustment;
+    }
+    // One subtraction per occluded ray, not one multiplication: the sum has to round as it always did.
+    for (int ray = 0; ray < occluded_rays[s_idx]; ++ray)
+      result[s_idx] -= decrease_step;
+  }
 
   BOOST_LOG_TRIVIAL(debug)
       << "SeamPlacer: raycast visibility of " << samples.positions.size() << " samples over " << triangles.indices.size()
