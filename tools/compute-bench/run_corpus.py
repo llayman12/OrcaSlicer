@@ -59,12 +59,13 @@ PERF_GROUPS = [
     ("Gyroid field and marching squares", r"marchsq|Gyroid|TPMS"),
     ("Tree and normal support", r"TreeSupport|TreeModelVolumes|Support"),
     # Clipper2 keeps its scanlines in a std::priority_queue<int64_t>.
-    ("Clipper2 (polygon clipping, offsetting)", r"Clipper2Lib::|ClipperLib::|std::priority_queue<long,"),
+    ("Clipper2 (polygon clipping, offsetting)", r"Clipper2Lib(_Z)?::|ClipperLib::|std::priority_queue<long,"),
     ("Voronoi diagram and Arachne walls", r"boost::polygon::|Arachne::|CGAL::|ParabolicTangent"),
     ("G-code export and post-processing", r"Slic3r::GCode|CoolingBuffer|fast_float|atof_decimal_point|Slic3r::Extruder|ExclusionVolumePathChecker|std::to_chars|__printf|vsnprintf"),
     ("Infill, other", r"Slic3r::Fill|mark_boundary_segments|Slic3r::Layer::make_fills|infill"),
     ("Mesh load, repair and simplification", r"Slic3r::its_|\bstl_|HashTableEdges|\bqh_|TriangleMesh|TriangleSelector|coplanar_edges|draco::"),
-    ("libm (sin, cos and other math calls)", r"^libm\."),
+    ("2D line-tree queries (distance, containment)", r"AABBTreeLines|squared_distance_to_indexed_primitives|Slic3r::contains\("),
+    ("libm (sin, cos and other math calls)", r"^libm\.|^\S+ (sin|cos|sincos|tan|atan2?|sqrt|hypot|exp|log|pow|fma|frexp|scalbn|ldexp|l?lround|nearbyint|floor|ceil)[fl]?@plt"),
     ("Allocation and memory copies", r"malloc|cfree|\bfree\b|rml::|scalable_|operator new|operator delete|calloc|realloc|__mem(cpy|move|set)|mem(cpy|move|set)"),
     ("TBB scheduler", r"tbb::detail::r1::"),
     ("Kernel", r"^\[kernel"),
@@ -254,19 +255,19 @@ def perf_profile(perf, cmd, run_dir, case_dir, out, case_id):
         if os.path.exists(data):
             os.remove(data)
         return {"error": f"perf record ended with {code}; see logs/{case_id}.perf.out"}
-    base = [perf, "report", "-i", data, "--stdio", "--no-children", "--sort", "dso,symbol"]
-    # Tab-separated, or perf pads every row to the width of the longest symbol. The second form is for a
-    # perf that does not take the first: padded, with two more columns after the symbol.
-    for more in (["--fields", "overhead,dso,symbol", "--field-separator", "\t"], ["--percent-limit", "0.05"]):
-        report = subprocess.run(base + more, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20 * 60)
-        text = report.stdout.decode(errors="replace")
-        rows = [[float(m.group(1)), m.group(2), re.sub(r"\s+-\s+-$", "", m.group(3).strip())]
-                for m in map(PERF_ROW.match, text.split("\n")) if m]
-        if rows:
-            break
+    report = subprocess.run([perf, "report", "-i", data, "--stdio", "--no-children", "--sort", "dso,symbol",
+                             "--fields", "overhead,dso,symbol", "--field-separator", "\t"],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20 * 60)
     os.remove(data)
+    text = report.stdout.decode(errors="replace")
+    # perf pads every row to the longest symbol and adds two columns after it, so the rows are kept and not its text.
+    rows = sorted(([float(m.group(1)), m.group(2), re.sub(r"\s+-\s+-$", "", m.group(3).strip())]
+                   for m in map(PERF_ROW.match, text.split("\n")) if m), key=lambda row: -row[0])
     with open(os.path.join(out, "perf", case_id + ".txt"), "w") as f:
-        f.write(text if rows else text + report.stderr.decode(errors="replace"))
+        if rows:
+            f.write("percent of samples\tlibrary\tfunction\n" + "".join(f"{share:.2f}\t{dso}\t{symbol}\n" for share, dso, symbol in rows))
+        else:
+            f.write(text + report.stderr.decode(errors="replace"))
     if not rows:
         return {"error": f"perf report gave no rows (exit {report.returncode}); see perf/{case_id}.txt"}
     groups = dict.fromkeys([name for name, _ in PERF_GROUPS] + [PERF_OTHER], 0.0)
