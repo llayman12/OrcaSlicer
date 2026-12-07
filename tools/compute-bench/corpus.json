@@ -1,0 +1,49 @@
+{
+    "machine": {
+        "type": "machine",
+        "from": "User",
+        "name": "compute-bench printer",
+        "printable_area": ["0x0", "350x0", "350x350", "0x350"],
+        "printable_height": "300",
+        "layer_change_gcode": "G92 E0"
+    },
+    "process": {
+        "type": "process",
+        "from": "User",
+        "name": "compute-bench process"
+    },
+    "cases": [
+        {
+            "id": "benchy",
+            "model": "resources/handy_models/3DBenchy.drc"
+        },
+        {
+            "id": "bunny_tree_support",
+            "model": "resources/handy_models/Stanford_Bunny.drc",
+            "process": {"enable_support": "1", "support_type": "tree(auto)"}
+        },
+        {
+            "id": "blob_2m_triangles",
+            "model": "gen:blob:2000000"
+        },
+        {
+            "id": "box_gyroid",
+            "model": "gen:box:150x150x60",
+            "process": {"sparse_infill_pattern": "gyroid", "sparse_infill_density": "15%"}
+        },
+        {
+            "id": "box_gyroid_optimized",
+            "model": "gen:box:150x150x60",
+            "process": {"sparse_infill_pattern": "gyroid", "sparse_infill_density": "15%", "gyroid_optimized": "1"}
+        },
+        {
+            "id": "plate_64_cubes",
+            "model": "resources/handy_models/OrcaCube_v2.drc",
+            "args": ["--arrange", "1", "--repetitions", "64"]
+        },
+        {
+            "id": "orcasliced_3mf",
+            "model": "resources/handy_models/OrcaSliced.3mf"
+        }
+    ]
+}

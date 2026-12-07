@@ -1,0 +1,162 @@
+name: Compute bench
+
+# Development workflow of the compute-backend fork branch; not meant for upstream.
+#
+# Builds the Linux x86_64 AppImage with upstream's own reusable build, slices the corpus in
+# tools/compute-bench with it, and uploads the G-code, its fingerprints, the logs and a
+# timing summary. Two runs are compared with scripts/gcode_fingerprint.py compare.
+#
+# The AppImage is cached under a key made from the trees it is built from, so a push that
+# only changes the corpus, the harness or the notes skips the build.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feature/compute-backend
+      - 'spike/**'
+    paths:
+      - 'deps/**'
+      - 'deps_src/**'
+      - 'cmake/**'
+      - 'src/**'
+      - '**/CMakeLists.txt'
+      - 'version.inc'
+      - 'resources/**'
+      - 'localization/**'
+      - 'build_linux.sh'
+      - 'scripts/**'
+      - 'tools/compute-bench/**'
+      - '.github/workflows/compute_bench.yml'
+
+concurrency:
+  group: compute-bench-${{ github.ref }}
+  # A finished build saves the caches the next run restores, so pushes queue.
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  APPIMAGE_DIR: orca-appimage
+
+jobs:
+  binary:
+    name: Look for a cached AppImage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+      hit: ${{ steps.lookup.outputs.cache-hit }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          lfs: 'false'
+          # Only the tree ids are read, and the root tree holds them all.
+          sparse-checkout: .github
+      - name: Key the AppImage by its sources
+        id: key
+        run: |
+          # Everything build_linux.sh compiles or packs. Keep in step with the paths above.
+          trees=$(git rev-parse HEAD:deps HEAD:deps_src HEAD:cmake HEAD:src HEAD:CMakeLists.txt HEAD:version.inc \
+            HEAD:resources HEAD:localization HEAD:build_linux.sh HEAD:scripts | sha256sum | cut -c1-32)
+          echo "key=compute-bench-appimage-linux-x86_64-$trees" >> "$GITHUB_OUTPUT"
+      - name: Look up the AppImage
+        id: lookup
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.APPIMAGE_DIR }}
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+
+  build:
+    name: Build
+    needs: binary
+    if: ${{ needs.binary.outputs.hit != 'true' }}
+    # actions: write lets the build drop its older compiler cache entries.
+    permissions:
+      actions: write
+      contents: read
+    uses: ./.github/workflows/build_check_cache.yml
+    with:
+      os: ubuntu-24.04
+    secrets: inherit
+
+  bench:
+    name: Slice the corpus
+    needs: [binary, build]
+    if: ${{ !cancelled() && needs.binary.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.build.result) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          lfs: 'false'
+          sparse-checkout: |
+            /tools/compute-bench/
+            /scripts/gcode_fingerprint.py
+            /resources/handy_models/
+          sparse-checkout-cone-mode: false
+
+      - name: Restore the AppImage
+        id: restore
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.APPIMAGE_DIR }}
+          key: ${{ needs.binary.outputs.key }}
+
+      - name: Download the AppImage this run built
+        if: ${{ steps.restore.outputs.cache-hit != 'true' }}
+        uses: actions/download-artifact@v8
+        with:
+          pattern: OrcaSlicer_Linux_ubuntu_2404_V*
+          path: ${{ env.APPIMAGE_DIR }}
+
+      # Saved before the corpus runs, so a failing case does not cost the next run a build.
+      - name: Save the AppImage
+        if: ${{ steps.restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.APPIMAGE_DIR }}
+          key: ${{ needs.binary.outputs.key }}
+
+      - name: Extract the AppImage
+        run: |
+          set -euo pipefail
+          mapfile -t found < <(find "$PWD/$APPIMAGE_DIR" -name '*.AppImage')
+          [ ${#found[@]} -eq 1 ] || { echo "expected one AppImage, found: ${found[*]:-none}" >&2; exit 1; }
+          chmod +x "${found[0]}"
+          cd "$RUNNER_TEMP"
+          "${found[0]}" --appimage-extract > /dev/null
+          # AppRun sets up the bundled libraries and execs the binary.
+          [ -x squashfs-root/AppRun ] || { echo "no AppRun in the AppImage" >&2; exit 1; }
+          echo "ORCA_BIN=$PWD/squashfs-root/AppRun" >> "$GITHUB_ENV"
+
+      # The host libraries the AppImage leaves out, as in mcp_sweep.yml.
+      - name: Install the AppImage's host runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libopengl0 libgl1 libegl1 libgl1-mesa-dri libwebkit2gtk-4.1-0
+
+      - name: Slice the corpus
+        run: python3 tools/compute-bench/run_corpus.py --bin "$ORCA_BIN" --out "$RUNNER_TEMP/compute-bench" --work "$RUNNER_TEMP/compute-bench-work"
+
+      - name: Fingerprint the G-code
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: python3 scripts/gcode_fingerprint.py fingerprint "$RUNNER_TEMP/compute-bench/gcode" -o "$RUNNER_TEMP/compute-bench/fingerprints.tsv"
+
+      - name: Publish the summary
+        if: ${{ !cancelled() }}
+        run: cat "$RUNNER_TEMP/compute-bench/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: compute-bench-${{ github.sha }}
+          path: ${{ runner.temp }}/compute-bench/
+          retention-days: 30
+          if-no-files-found: error
