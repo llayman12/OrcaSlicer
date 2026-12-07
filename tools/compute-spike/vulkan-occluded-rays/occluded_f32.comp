@@ -1,0 +1,177 @@
+#version 460
+
+// Whether the mesh occludes each ray, in single precision, for the rays where single precision can tell.
+//
+// Every quantity the CPU code decides on is computed here with a bound on its rounding error. A ray is given
+// an answer only when no decision is within its bound; every other ray is marked UNCERTAIN and left to the
+// CPU code. The answer of a ray therefore never depends on how this device rounds.
+//
+// The bound of a sum of products is kappa times the same sum over the absolute values, with
+// kappa = margin * 2^-24. A margin of 8 covers the operations below, and 16 leaves a factor of two.
+
+layout(local_size_x = 64) in;
+
+struct Node {
+    vec3 bmin;
+    // The triangle of a leaf, INNER for an inner node.
+    int  idx;
+    vec3 bmax;
+    int  unused;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer Nodes { Node nodes[]; };
+// Three vertices per triangle.
+layout(std430, set = 0, binding = 1) readonly buffer Triangles { vec4 vertices[]; };
+// Origin and direction of each ray.
+layout(std430, set = 0, binding = 2) readonly buffer Rays { vec4 rays[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer States { int states[]; };
+
+layout(push_constant) uniform Params {
+    float kappa;
+    uint  ray_count;
+} params;
+
+const int INNER = -2;
+
+const int NOT_OCCLUDED = 0;
+const int OCCLUDED     = 1;
+const int UNCERTAIN    = 2;
+
+// The eps of intersect_ray_first_hit(), 0.000001, from below and from above.
+const float EPS_BELOW = 0.999999e-6;
+const float EPS_ABOVE = 1.000001e-6;
+
+// The cross product of two vectors of absolute values, with every term added: the size of what cross() rounds.
+vec3 abs_cross(vec3 a, vec3 b)
+{
+    return vec3(a.y * b.z + a.z * b.y, a.z * b.x + a.x * b.z, a.x * b.y + a.y * b.x);
+}
+
+void main()
+{
+    const uint ray = gl_GlobalInvocationID.x;
+    if (ray >= params.ray_count)
+        return;
+
+    const vec3  origin = rays[2u * ray].xyz;
+    const vec3  dir    = rays[2u * ray + 1u].xyz;
+    const float kappa  = params.kappa;
+    const float INF = uintBitsToFloat(0x7F800000u);
+    // A ray along an axis plane stays between two faces of a box or outside them, at every distance. Every
+    // sample on a face that is square to an axis casts such rays: a fifth of its directions lie in its plane.
+    const bvec3 along    = equal(dir, vec3(0.0));
+    const vec3  inv_dir  = mix(1.0 / dir, vec3(0.0), along);
+    const bvec3 negative = lessThan(dir, vec3(0.0));
+    const vec3  abs_dir  = abs(dir);
+    // The ray runs in the plane of a face of a box it meets. The CPU code multiplies 0 by infinity there and
+    // enters the box or not by which axis it is, so the answer is its to give.
+    bool        in_a_face = all(along);
+    // The largest distance the nearest certain hit can have.
+    float nearest_hit = INF;
+    // The smallest distance at which a triangle may be hit, by what a hit there would mean: the triangle faces
+    // the ray (it occludes), faces away, or that cannot be told.
+    float nearest_facing = INF, nearest_away = INF, nearest_unknown = INF;
+
+    uint stack[65];
+    int  stack_size = 0;
+    stack[stack_size ++] = 0u;
+    while (stack_size > 0) {
+        const uint node_idx = stack[-- stack_size];
+        const Node node     = nodes[node_idx];
+
+        // The distances at which the ray enters and leaves the box, pushed apart by their rounding errors.
+        // A NaN fails every comparison, so the box is entered.
+        if (any(along)) {
+            const bvec3 below = lessThan(origin, node.bmin), above = greaterThan(origin, node.bmax);
+            if ((along.x && (below.x || above.x)) || (along.y && (below.y || above.y)) || (along.z && (below.z || above.z)))
+                continue;
+            const bvec3 on_min = equal(origin, node.bmin), on_max = equal(origin, node.bmax);
+            if ((along.x && (on_min.x || on_max.x)) || (along.y && (on_min.y || on_max.y)) || (along.z && (on_min.z || on_max.z)))
+                in_a_face = true;
+        }
+        const vec3 t_in  = mix((mix(node.bmin, node.bmax, negative) - origin) * inv_dir, vec3(- INF), along);
+        const vec3 t_out = mix((mix(node.bmax, node.bmin, negative) - origin) * inv_dir, vec3(INF), along);
+        float      enter = t_in.x;
+        if (t_in.y > enter) enter = t_in.y;
+        if (t_in.z > enter) enter = t_in.z;
+        float      leave = t_out.x;
+        if (t_out.y < leave) leave = t_out.y;
+        if (t_out.z < leave) leave = t_out.z;
+        enter -= kappa * abs(enter);
+        leave += kappa * abs(leave);
+        // Beyond the nearest certain hit nothing changes the answer.
+        if (enter > leave || leave < 0.0 || enter > nearest_hit * (1.0 + kappa))
+            continue;
+
+        if (node.idx == INNER) {
+            stack[stack_size ++] = node_idx * 2u + 2u;
+            stack[stack_size ++] = node_idx * 2u + 1u;
+            continue;
+        }
+
+        // detail::intersect_triangle() of AABBTreeIndirect.hpp, each value with its bound.
+        const uint  first  = 3u * uint(node.idx);
+        const vec3  vert0  = vertices[first].xyz;
+        const vec3  edge1  = vertices[first + 1u].xyz - vert0;
+        const vec3  edge2  = vertices[first + 2u].xyz - vert0;
+        const vec3  pvec   = cross(dir, edge2);
+        const vec3  pvec_a = abs_cross(abs_dir, abs(edge2));
+        const float det    = dot(edge1, pvec);
+        const float det_e  = kappa * dot(abs(edge1), pvec_a);
+        const float det_a  = abs(det);
+        // The ray is parallel to the triangle as the CPU code counts it: no hit.
+        if (det_a + det_e < EPS_BELOW)
+            continue;
+
+        const float sign   = det < 0.0 ? -1.0 : 1.0;
+        const vec3  tvec   = origin - vert0;
+        const vec3  tvec_a = abs(tvec);
+        const float u      = sign * dot(tvec, pvec);
+        const float u_e    = kappa * dot(tvec_a, pvec_a);
+        const vec3  qvec   = cross(tvec, edge1);
+        const vec3  qvec_a = abs_cross(tvec_a, abs(edge1));
+        const float v      = sign * dot(dir, qvec);
+        const float v_e    = kappa * dot(abs_dir, qvec_a);
+        const float t      = sign * dot(edge2, qvec);
+        const float t_e    = kappa * dot(abs(edge2), qvec_a);
+
+        // Neither parallel for certain nor of a certain sign. The sign of det is also the side of the triangle
+        // the ray comes from, and twice the bound covers the float arithmetic the CPU code decides that with.
+        if (det_a - det_e <= EPS_ABOVE || det_a <= 2.0 * det_e) {
+            // Whatever its sign, a hit needs u and v between 0 and det. A ray along the plane of the triangle
+            // but off the triangle fails that by far: every sample casts such rays over its own triangle.
+            if (abs(u) - u_e <= det_a + det_e && abs(v) - v_e <= det_a + det_e)
+                nearest_unknown = 0.0;
+            continue;
+        }
+
+        // Outside the triangle or behind the origin for certain.
+        if (u < - u_e || u - det_a > u_e + det_e || v < - v_e || u + v - det_a > u_e + v_e + det_e || t < - t_e)
+            continue;
+        const bool  certain = u >= u_e && det_a - u >= u_e + det_e && v >= v_e && det_a - u - v >= u_e + v_e + det_e && t > t_e;
+        const float nearest  = max(t - t_e, 0.0) / (det_a + det_e) * (1.0 - kappa);
+        const float farthest = (t + t_e) / (det_a - det_e) * (1.0 + kappa);
+        if (certain && farthest < nearest_hit)
+            nearest_hit = farthest;
+        if (det > 0.0)
+            nearest_facing = min(nearest_facing, nearest);
+        else
+            nearest_away = min(nearest_away, nearest);
+    }
+
+    int state;
+    if (in_a_face)
+        state = UNCERTAIN;
+    else if (nearest_hit == INF)
+        // No certain hit: no hit at all when no triangle may be hit either.
+        state = nearest_facing == INF && nearest_away == INF && nearest_unknown == INF ? NOT_OCCLUDED : UNCERTAIN;
+    else {
+        // The CPU code may take any of the hits this close to the nearest for the first one.
+        const float limit   = nearest_hit * (1.0 + kappa);
+        const bool  facing  = nearest_facing <= limit;
+        const bool  away    = nearest_away <= limit;
+        const bool  unknown = nearest_unknown <= limit;
+        state = unknown || (facing && away) ? UNCERTAIN : facing ? OCCLUDED : NOT_OCCLUDED;
+    }
+    states[ray] = state;
+}

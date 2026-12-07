@@ -1,0 +1,99 @@
+name: Compute spike (Vulkan)
+
+# Development workflow of a spike branch of the compute-backend fork; not meant for upstream.
+#
+# Builds tools/compute-spike/vulkan-occluded-rays against libslic3r's sources, runs its shaders on Mesa's
+# software Vulkan driver and fails when a shader answer that has to equal the CPU's does not.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'spike/**'
+    paths:
+      - 'tools/compute-spike/**'
+      - 'src/libslic3r/Compute/**'
+      - 'src/libslic3r/AABBTreeIndirect.hpp'
+      - 'src/libslic3r/TriangleSetSampling.cpp'
+      - '.github/workflows/compute_spike_vulkan.yml'
+
+concurrency:
+  group: compute-spike-vulkan-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    name: Shaders against the CPU code (${{ matrix.cxx }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # The CPU code is the reference, so it is built by both compilers.
+        cxx: [g++, clang++]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          lfs: 'false'
+          sparse-checkout: |
+            tools/compute-spike
+            src/libslic3r
+            deps_src
+            deps/Eigen
+            tests/data
+
+      # Installed on the runner for this job only; none of it becomes a dependency of OrcaSlicer.
+      - name: Install the Vulkan driver, the shader compiler and the headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libvulkan-dev mesa-vulkan-drivers glslang-tools libtbb-dev libboost-dev libcereal-dev
+
+      - name: Fetch the Eigen release that deps/Eigen pins
+        run: |
+          set -euo pipefail
+          url=$(grep -oE 'https://[^ ]+\.zip' deps/Eigen/Eigen.cmake)
+          sha=$(grep -oE 'SHA256=[0-9a-f]+' deps/Eigen/Eigen.cmake | cut -d= -f2)
+          curl -sSL -o "$RUNNER_TEMP/eigen.zip" "$url"
+          echo "$sha  $RUNNER_TEMP/eigen.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/eigen.zip" -d "$RUNNER_TEMP/eigen"
+          echo "EIGEN_DIR=$(echo "$RUNNER_TEMP"/eigen/eigen-*)" >> "$GITHUB_ENV"
+
+      - name: Build
+        env:
+          CXX: ${{ matrix.cxx }}
+          GLSLANG: glslangValidator
+        run: |
+          "$CXX" --version | head -n 1
+          tools/compute-spike/vulkan-occluded-rays/build.sh "$RUNNER_TEMP/spike"
+
+      - name: Compare the shaders with the CPU code
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/spike/spike" --shaders "$RUNNER_TEMP/spike" --json "$RUNNER_TEMP/spike/results.json" \
+            --mesh blob:16000 --mesh boxes --mesh obj:tests/data/frog_legs.obj --mesh obj:tests/data/extruder_idler.obj \
+            --mesh blob:200000 | tee "$RUNNER_TEMP/spike/results.txt"
+
+      - name: Publish the results
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo '## Shaders against the CPU code (${{ matrix.cxx }})'
+            echo '```'
+            cat "$RUNNER_TEMP/spike/results.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: compute-spike-vulkan-${{ matrix.cxx }}-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/spike/results.txt
+            ${{ runner.temp }}/spike/results.json
+          retention-days: 30
+          if-no-files-found: error

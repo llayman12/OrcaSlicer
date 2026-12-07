@@ -1,0 +1,159 @@
+#version 460
+
+// The first triangle each ray reaches, found the way AABBTreeIndirect::intersect_ray_first_hit() finds it:
+// the same tree, the same order of the search, and the same arithmetic in double precision, operation by
+// operation. Every variable is `precise`, so no product and sum are fused and no sum is reordered.
+
+layout(local_size_x = 64) in;
+
+struct Node {
+    vec3 bmin;
+    // The triangle of a leaf, INNER for an inner node.
+    int  idx;
+    vec3 bmax;
+    int  unused;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer Nodes { Node nodes[]; };
+// Three vertices per triangle.
+layout(std430, set = 0, binding = 1) readonly buffer Triangles { vec4 vertices[]; };
+// Origin and direction of each ray, the float values the CPU code widens to double.
+layout(std430, set = 0, binding = 2) readonly buffer Rays { vec4 rays[]; };
+// 1 / direction of each ray, divided on the CPU: a GPU need not round a division as IEEE 754 does.
+layout(std430, set = 0, binding = 3) readonly buffer InverseDirections { dvec4 inverse_directions[]; };
+// The triangle each ray reaches first, -1 for none.
+layout(std430, set = 0, binding = 4) writeonly buffer Hits { int hits[]; };
+
+layout(push_constant) uniform Params {
+    double eps;
+    uint   ray_count;
+    // Always 0. A value the shader compiler cannot know, see keep_as_float().
+    uint   zero;
+} params;
+
+const int INNER = -2;
+
+// The value rounded to a float, as the CPU code keeps the distance of a hit. Mesa's compiler drops a conversion
+// to float and back as if it changed nothing, so the bits of the float pass through an operation it cannot
+// fold away.
+double keep_as_float(double value)
+{
+    return double(uintBitsToFloat(floatBitsToUint(float(value)) ^ params.zero));
+}
+
+// As Eigen sums three products: the first two, then the third.
+double dot3(dvec3 a, dvec3 b)
+{
+    precise double xy = a.x * b.x + a.y * b.y;
+    precise double r  = xy + a.z * b.z;
+    return r;
+}
+
+dvec3 cross3(dvec3 a, dvec3 b)
+{
+    precise double x = a.y * b.z - a.z * b.y;
+    precise double y = a.z * b.x - a.x * b.z;
+    precise double z = a.x * b.y - a.y * b.x;
+    return dvec3(x, y, z);
+}
+
+// detail::intersect_triangle() of AABBTreeIndirect.hpp.
+bool intersect_triangle(dvec3 orig, dvec3 dir, dvec3 vert0, dvec3 vert1, dvec3 vert2, out double t)
+{
+    precise dvec3  edge1 = vert1 - vert0;
+    precise dvec3  edge2 = vert2 - vert0;
+    precise dvec3  pvec  = cross3(dir, edge2);
+    precise double det   = dot3(edge1, pvec);
+    precise dvec3  qvec;
+    precise double u;
+    precise double v;
+    t = 0.0lf;
+
+    if (det > params.eps) {
+        precise dvec3 tvec = orig - vert0;
+        u = dot3(tvec, pvec);
+        if (u < 0.0lf || u > det)
+            return false;
+        qvec = cross3(tvec, edge1);
+        v = dot3(dir, qvec);
+        precise double uv = u + v;
+        if (v < 0.0lf || uv > det)
+            return false;
+    } else if (det < - params.eps) {
+        precise dvec3 tvec = orig - vert0;
+        u = dot3(tvec, pvec);
+        if (u > 0.0lf || u < det)
+            return false;
+        qvec = cross3(tvec, edge1);
+        v = dot3(dir, qvec);
+        precise double uv = u + v;
+        if (v > 0.0lf || uv < det)
+            return false;
+    } else
+        return false;
+
+    precise double inv_det = 1.0lf / det;
+    precise double tt      = dot3(edge2, qvec) * inv_det;
+    t = tt;
+    return true;
+}
+
+void main()
+{
+    const uint ray = gl_GlobalInvocationID.x;
+    if (ray >= params.ray_count)
+        return;
+
+    const dvec3 origin  = dvec3(rays[2u * ray].xyz);
+    const dvec3 dir     = dvec3(rays[2u * ray + 1u].xyz);
+    const dvec3 inv_dir = inverse_directions[ray].xyz;
+    const bool  neg_x   = inv_dir.x < 0.0lf;
+    const bool  neg_y   = inv_dir.y < 0.0lf;
+    const bool  neg_z   = inv_dir.z < 0.0lf;
+
+    double min_t = double(uintBitsToFloat(0x7F800000u)); // infinity
+    int    found = -1;
+
+    // At most one node per level waits for its left sibling's subtree, plus that sibling.
+    uint stack[65];
+    int  stack_size = 0;
+    stack[stack_size ++] = 0u;
+    while (stack_size > 0) {
+        const uint node_idx = stack[-- stack_size];
+        const Node node     = nodes[node_idx];
+
+        // detail::ray_box_intersect_invdir_signs() of AABBTreeIndirect.hpp.
+        precise double tx0 = (double(neg_x ? node.bmax.x : node.bmin.x) - origin.x) * inv_dir.x;
+        precise double tx1 = (double(neg_x ? node.bmin.x : node.bmax.x) - origin.x) * inv_dir.x;
+        precise double ty0 = (double(neg_y ? node.bmax.y : node.bmin.y) - origin.y) * inv_dir.y;
+        precise double ty1 = (double(neg_y ? node.bmin.y : node.bmax.y) - origin.y) * inv_dir.y;
+        precise double tz0 = (double(neg_z ? node.bmax.z : node.bmin.z) - origin.z) * inv_dir.z;
+        precise double tz1 = (double(neg_z ? node.bmin.z : node.bmax.z) - origin.z) * inv_dir.z;
+        const double txy_min = ty0 > tx0 ? ty0 : tx0;
+        const double txy_max = ty1 < tx1 ? ty1 : tx1;
+        const double tmin    = tz0 > txy_min ? tz0 : txy_min;
+        const double tmax    = tz1 < txy_max ? tz1 : txy_max;
+        if (! (tmin <= tmax && tmin < min_t && tmax > 0.0lf))
+            continue;
+
+        if (node.idx != INNER) {
+            const uint first = 3u * uint(node.idx);
+            double     t;
+            if (intersect_triangle(origin, dir, dvec3(vertices[first].xyz), dvec3(vertices[first + 1u].xyz),
+                                   dvec3(vertices[first + 2u].xyz), t)
+                && t > 0.0lf) {
+                const double t_kept = keep_as_float(t);
+                if (t_kept < min_t || node_idx == 0u) {
+                    found = node.idx;
+                    min_t = t_kept;
+                }
+            }
+        } else {
+            // The right child first, so that the left subtree is searched first.
+            stack[stack_size ++] = node_idx * 2u + 2u;
+            stack[stack_size ++] = node_idx * 2u + 1u;
+        }
+    }
+
+    hits[ray] = found;
+}
