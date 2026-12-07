@@ -4,7 +4,9 @@ name: Compute bench
 #
 # Builds the Linux x86_64 AppImage with upstream's own reusable build, slices the corpus in
 # tools/compute-bench with it, and uploads the G-code, its fingerprints, the logs and a
-# timing summary. Two runs are compared with scripts/gcode_fingerprint.py compare.
+# timing summary. The run fails when the G-code of a case differs from the baseline in
+# tools/compute-bench/baseline.tsv, the fingerprints of the upstream commit the branch
+# started from. A run that builds also runs the unit tests the build made.
 #
 # The AppImage is cached under a key made from the trees it is built from, so a push that
 # only changes the corpus, the harness or the notes skips the build.
@@ -19,6 +21,7 @@ on:
       - 'deps_src/**'
       - 'cmake/**'
       - 'src/**'
+      - 'tests/**'
       - '**/CMakeLists.txt'
       - 'version.inc'
       - 'resources/**'
@@ -57,8 +60,8 @@ jobs:
       - name: Key the AppImage by its sources
         id: key
         run: |
-          # Everything build_linux.sh compiles or packs. Keep in step with the paths above.
-          trees=$(git rev-parse HEAD:deps HEAD:deps_src HEAD:cmake HEAD:src HEAD:CMakeLists.txt HEAD:version.inc \
+          # Everything build_linux.sh compiles or packs, the unit tests included. Keep in step with the paths above.
+          trees=$(git rev-parse HEAD:deps HEAD:deps_src HEAD:cmake HEAD:src HEAD:tests HEAD:CMakeLists.txt HEAD:version.inc \
             HEAD:resources HEAD:localization HEAD:build_linux.sh HEAD:scripts | sha256sum | cut -c1-32)
           echo "key=compute-bench-appimage-linux-x86_64-$trees" >> "$GITHUB_OUTPUT"
       - name: Look up the AppImage
@@ -81,6 +84,20 @@ jobs:
     with:
       os: ubuntu-24.04
     secrets: inherit
+
+  # The build packs the tests it compiled; a run that skips the build has nothing new to test.
+  unit_tests:
+    name: Linux x86_64
+    needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    # actions: write lets the job delete the test artifact once the tests pass.
+    permissions:
+      actions: write
+      contents: read
+    uses: ./.github/workflows/unit_tests.yml
+    with:
+      os: ubuntu-24.04
+      artifact: ${{ github.sha }}-tests-linux-x86_64
 
   bench:
     name: Slice the corpus
@@ -158,13 +175,24 @@ jobs:
             --work "$RUNNER_TEMP/compute-bench-work" ${PERF_BIN:+--perf "$PERF_BIN"}
 
       - name: Fingerprint the G-code
+        id: fingerprint
         if: ${{ !cancelled() }}
-        continue-on-error: true
         run: python3 scripts/gcode_fingerprint.py fingerprint "$RUNNER_TEMP/compute-bench/gcode" -o "$RUNNER_TEMP/compute-bench/fingerprints.tsv"
 
       - name: Publish the summary
         if: ${{ !cancelled() }}
         run: cat "$RUNNER_TEMP/compute-bench/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      # The gate of the branch: no change here may alter what the CPU path prints.
+      - name: Compare the G-code with the baseline
+        if: ${{ !cancelled() && steps.fingerprint.outcome == 'success' }}
+        run: |
+          report="$RUNNER_TEMP/compute-bench/baseline_compare.txt"
+          status=0
+          python3 scripts/gcode_fingerprint.py compare tools/compute-bench/baseline.tsv \
+            "$RUNNER_TEMP/compute-bench/fingerprints.tsv" > "$report" 2>&1 || status=$?
+          { echo '## G-code against the baseline'; echo '```'; cat "$report"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
       - name: Upload the results
         if: ${{ !cancelled() }}

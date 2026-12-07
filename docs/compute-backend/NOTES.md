@@ -173,4 +173,6 @@ The corpus in `tools/compute-bench/corpus.json` fills every slot of handoff §9 
 - The 2M-triangle model and the Gyroid box are generated, and the 50+ part plate is `OrcaCube_v2.drc` with `--clone-objects 64`. `--repetitions` does not work for a mesh file: the CLI resets the plate number to 0 for anything that is not a 3MF project (`src/OrcaSlicer.cpp:2103-2107`).
 - The bunny with tree supports stands in for the support-heavy figurine.
 
+`tools/compute-bench/baseline.tsv` holds the fingerprint of each case's G-code as the build of the baseline commit in `BASELINE.md` slices it, written by `scripts/gcode_fingerprint.py fingerprint`. The Compute bench workflow fails when a case no longer matches it. The fingerprint leaves out the line with the date, the config block and the object id comments, and covers every other byte. Take a new baseline from a build of the new upstream commit after a rebase, and from a build without the compute changes when the corpus or its presets change; never from the branch under test.
+
 Still to source, with a licence check for each: a scanned sculpture of 2M triangles or more, and a figurine that needs heavy tree support. `docs/compute-backend/PROFILE.md` has the baseline measured on the corpus as it is.
