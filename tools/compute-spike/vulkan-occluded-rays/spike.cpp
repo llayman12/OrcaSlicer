@@ -28,14 +28,18 @@
 #include <vulkan/vulkan.h>
 
 #include "libslic3r/AABBTreeIndirect.hpp"
+#include "libslic3r/Compute/Backend.hpp"
 #include "libslic3r/Compute/OccludedRays.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/TriangleSetSampling.hpp"
 
-// Built with wgpu-native (WGPU_DIR of build.sh), the single-precision shader also runs through wgpu.
+// Built with wgpu-native (WGPU_DIR of build.sh), the single-precision shader also runs through wgpu, and so
+// does the backend of libslic3r that is built on it.
 #ifdef SPIKE_WGPU
 #include "../wgpu-occluded-rays/wgpu_runner.hpp"
+#include "libslic3r/Compute/OccludedRaysWgsl.hpp"
+#include "libslic3r/Compute/WgpuBackend.hpp"
 #else
 class WgpuRunner;
 #endif
@@ -962,9 +966,49 @@ void compare_occlusion(Gpu *gpu, const std::vector<uint32_t> &shader, WgpuRunner
         gpu->release_buffers();
 }
 
-// Either of `gpu` and `wgpu` may be null: the shaders that need it are skipped.
-void run_scene(Gpu *gpu, WgpuRunner *wgpu, const std::string &shader_dir, const Scene &scene, size_t sample_count,
-               const std::vector<double> &margins, Report &report)
+#ifdef SPIKE_WGPU
+// What the backend said of its last op.
+Compute::WgpuOpStats last_backend_stats;
+
+// The backend of libslic3r on the query of the op: every count has to be the op's. Twice, as the first op on a
+// device pays for what the device sets up once.
+void compare_backend(Compute::Backend &backend, const Compute::OccludedRaysQuery &query, const Scene &scene,
+                     const std::vector<int> &op_counts, Report &report)
+{
+    const Compute::Fit fit = backend.fit(query);
+    const char        *fit_name = fit == Compute::Fit::Faster ? "faster" : fit == Compute::Fit::Supported ? "supported" : "unsupported";
+    for (int run = 0; run < 2; ++run) {
+        std::vector<int> counts;
+        last_backend_stats = {};
+        const auto   start   = std::chrono::steady_clock::now();
+        const bool   done    = backend.count_occluded_rays(query, counts);
+        const double seconds = seconds_since(start);
+        size_t       different = 0;
+        if (done && counts.size() == op_counts.size())
+            for (size_t sample = 0; sample < counts.size(); ++sample)
+                different += counts[sample] != op_counts[sample];
+        const bool same = done && counts.size() == op_counts.size() && different == 0;
+        const Compute::WgpuOpStats &stats = last_backend_stats;
+        std::printf("  the backend (%s): %s, %zu rays left to the CPU, %.3f s: rays and mesh laid out in %.3f, device %.3f, "
+                    "counted in %.3f\n", fit_name, ! done ? "no result" : same ? "every count is the op's" : "COUNTS DIFFER",
+                    stats.uncertain_rays, seconds, stats.pack_seconds, stats.device_seconds, stats.resolve_seconds);
+        if (done && ! same)
+            std::printf("    %zu of %zu counts differ\n", different, op_counts.size());
+        std::ostringstream row;
+        row << "{\"mesh\": \"" << scene.name << "\", \"triangles\": " << scene.mesh.indices.size()
+            << ", \"rays\": \"seam placer\", \"shader\": \"backend\", \"run\": " << run << ", \"fit\": \"" << fit_name
+            << "\", \"same\": " << (same ? "true" : "false") << ", \"different\": " << different << ", \"uncertain\": "
+            << stats.uncertain_rays << ", \"seconds\": " << seconds << ", \"pack_seconds\": " << stats.pack_seconds
+            << ", \"device_seconds\": " << stats.device_seconds << ", \"resolve_seconds\": " << stats.resolve_seconds << "}";
+        report.add(row.str());
+        report.all_same = report.all_same && same;
+    }
+}
+#endif
+
+// Any of `gpu`, `wgpu` and `backend` may be null: what needs it is skipped.
+void run_scene(Gpu *gpu, WgpuRunner *wgpu, Compute::Backend *backend, const std::string &shader_dir, const Scene &scene,
+               size_t sample_count, const std::vector<double> &margins, Report &report)
 {
     std::printf("%s: %zu triangles\n", scene.name.c_str(), scene.mesh.indices.size());
     std::vector<uint32_t> first_hit_f64, occluded_f32;
@@ -981,10 +1025,10 @@ void run_scene(Gpu *gpu, WgpuRunner *wgpu, const std::string &shader_dir, const 
     const std::vector<Vec3f> directions = seam_placer_directions();
     const Rays               rays       = rays_of_samples(samples, directions);
 
-    auto                   start      = std::chrono::steady_clock::now();
-    const std::vector<int> op_counts  = Compute::count_occluded_rays(
-        { scene.mesh, scene.tree, scene.mesh.indices.size(), samples, directions });
-    const double           op_seconds = seconds_since(start);
+    const Compute::OccludedRaysQuery query{ scene.mesh, scene.tree, scene.mesh.indices.size(), samples, directions };
+    auto                             start      = std::chrono::steady_clock::now();
+    const std::vector<int>           op_counts  = Compute::count_occluded_rays(query);
+    const double                     op_seconds = seconds_since(start);
 
     start = std::chrono::steady_clock::now();
     const std::vector<int> cpu_hits    = cpu_first_hits(scene.mesh, scene.tree, rays);
@@ -1019,6 +1063,11 @@ void run_scene(Gpu *gpu, WgpuRunner *wgpu, const std::string &shader_dir, const 
     // The seconds of the op, which derives the rays as well as casting them.
     report.add(cpu_row(scene, "seam placer", rays, cpu_hits, op_seconds));
 
+#ifdef SPIKE_WGPU
+    if (backend != nullptr)
+        compare_backend(*backend, query, scene, op_counts, report);
+#endif
+
     if (! first_hit_f64.empty())
         compare_first_hits(*gpu, first_hit_f64, scene, "seam placer", rays, cpu_hits, cpu_seconds, report);
     compare_occlusion(gpu, occluded_f32, wgpu, scene, "seam placer", rays, cpu_hits, margins, report);
@@ -1047,6 +1096,8 @@ int main(int argc, char **argv)
     // "required", "optional" (go on without a Vulkan device) or "off".
     std::string              vulkan = "required";
     bool                     mirror_has_to_agree = true;
+    // Whether libslic3r's backend runs as well, in a build with wgpu.
+    bool                     with_backend = true;
     // The backend of wgpu that belongs to the system.
 #if defined(__APPLE__)
     std::string wgpu_backend = "metal";
@@ -1089,6 +1140,12 @@ int main(int argc, char **argv)
             }
             else if (arg == "--wgpu-backend")
                 wgpu_backend = next();
+            else if (arg == "--backend") {
+                const std::string backend = next();
+                if (backend != "on" && backend != "off")
+                    throw std::runtime_error("--backend takes on or off");
+                with_backend = backend == "on";
+            }
             else if (arg == "--mirror") {
                 const std::string mirror = next();
                 if (mirror != "required" && mirror != "report")
@@ -1100,7 +1157,8 @@ int main(int argc, char **argv)
         } catch (const std::exception &error) {
             std::fprintf(stderr, "error: %s\nusage: spike [--shaders DIR] [--mesh blob:<triangles>|boxes|obj:<path>]... "
                                  "[--samples N] [--margins M,M,...] [--device NAME] [--json FILE] [--vulkan required|optional|off] "
-                                 "[--wgpu-backend vulkan|metal|dx12|dx12-dxc] [--mirror required|report]\n", error.what());
+                                 "[--wgpu-backend vulkan|metal|dx12|dx12-dxc] [--backend on|off] [--mirror required|report]\n",
+                         error.what());
             return 2;
         }
     }
@@ -1117,17 +1175,30 @@ int main(int argc, char **argv)
                 throw;
             std::printf("Vulkan: %s. The Vulkan shaders are skipped.\n", error.what());
         }
-        WgpuRunner *wgpu = nullptr;
-        std::string wgpu_description;
+        WgpuRunner                       *wgpu = nullptr;
+        std::string                       wgpu_description, backend_description;
+        std::shared_ptr<Compute::Backend> backend;
 #ifdef SPIKE_WGPU
-        std::ifstream wgsl_file(shader_dir + "/occluded_f32.wgsl");
-        if (! wgsl_file)
-            throw std::runtime_error("cannot open " + shader_dir + "/occluded_f32.wgsl");
-        std::ostringstream wgsl;
-        wgsl << wgsl_file.rdbuf();
-        WgpuRunner wgpu_runner(wgpu_backend, device, wgsl.str());
+        // The shader of libslic3r's backend, so that what is compared here is what the backend runs.
+        WgpuRunner wgpu_runner(wgpu_backend, device, Compute::occluded_rays_wgsl);
         wgpu             = &wgpu_runner;
         wgpu_description = wgpu_runner.description();
+        if (with_backend) {
+            // The backend itself, on the API it picks for this system. A software device is all a runner has.
+            Compute::WgpuBackendOptions options;
+            options.allow_software_device = true;
+            options.device_name           = device;
+            options.timeout_seconds       = 300.;
+            options.log   = [](const std::string &line) { std::fprintf(stderr, "%s\n", line.c_str()); };
+            options.stats = [](const Compute::WgpuOpStats &stats) { last_backend_stats = stats; };
+            std::string why_not;
+            const auto  start = std::chrono::steady_clock::now();
+            backend = Compute::make_wgpu_backend(options, why_not);
+            if (backend == nullptr)
+                throw std::runtime_error("no backend: " + why_not);
+            backend_description = backend->name();
+            std::printf("backend:      %s, made in %.3f s\n", backend_description.c_str(), seconds_since(start));
+        }
 #endif
         if (gpu == nullptr && wgpu == nullptr)
             throw std::runtime_error("no Vulkan device and no wgpu: nothing to run");
@@ -1136,12 +1207,12 @@ int main(int argc, char **argv)
         for (const std::string &spec : meshes) {
             Scene scene{ spec, make_mesh(spec), {} };
             scene.tree = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(scene.mesh.vertices, scene.mesh.indices);
-            run_scene(gpu.get(), wgpu, shader_dir, scene, sample_count, margins, report);
+            run_scene(gpu.get(), wgpu, backend.get(), shader_dir, scene, sample_count, margins, report);
         }
         if (! json_path.empty()) {
             std::ofstream out(json_path);
             out << "{\"device\": \"" << (gpu != nullptr ? gpu->properties.deviceName : "") << "\", \"wgpu\": \"" << wgpu_description
-                << "\", \"results\": [\n" << report.json.str() << "\n]}\n";
+                << "\", \"backend\": \"" << backend_description << "\", \"results\": [\n" << report.json.str() << "\n]}\n";
         }
         std::printf("%s\n", report.all_same ? "Every answer the shaders have to get right equals the CPU's." :
                                                 "Some shader answers differ from the CPU's.");

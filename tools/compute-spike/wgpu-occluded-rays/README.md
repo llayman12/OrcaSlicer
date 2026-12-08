@@ -7,11 +7,16 @@ dependency to the project. The findings are in `docs/compute-backend/SPIKE_WGPU.
 
 | File | What it is |
 |---|---|
-| `occluded_f32.wgsl` | `occluded_f32.comp` of the Vulkan spike, statement for statement. |
 | `wgpu_runner.cpp` | Runs the shader with [wgpu-native](https://github.com/gfx-rs/wgpu-native), the C library of wgpu. |
 
+The shader itself is the one libslic3r's wgpu backend runs, `src/libslic3r/Compute/OccludedRaysWgsl.hpp`:
+`occluded_f32.comp` of the Vulkan spike, statement for statement.
+
 There is no program of its own here. The spike program of `../vulkan-occluded-rays` runs both shaders on the
-same rays, so that their states can be compared ray by ray.
+same rays, so that their states can be compared ray by ray. It then runs the backend itself on the query of
+the op, twice, and prints whether every count is the op's, how many rays the backend left to the CPU code and
+what it took: laying out the rays and the mesh, the device, and the counting. The exit status is not 0 when a
+count differs. `--backend off` leaves the backend out.
 
 ## Build and run
 

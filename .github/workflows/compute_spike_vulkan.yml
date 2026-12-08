@@ -5,7 +5,8 @@ name: Compute spike (Vulkan and wgpu)
 # Builds tools/compute-spike/vulkan-occluded-rays against libslic3r's sources, runs its shaders on Mesa's
 # software Vulkan driver, directly and through wgpu, and fails when a shader answer that has to equal the CPU's
 # does not. Two more jobs run the wgpu shader on Metal, on the GPU of a macOS runner, and on Direct3D 12, on the
-# software device of a Windows runner.
+# software device of a Windows runner. Every job also runs libslic3r's wgpu backend on the device it has, and
+# fails when a count of the backend is not the count of the CPU code.
 on:
   workflow_dispatch:
   push:
@@ -244,7 +245,7 @@ jobs:
           icd=$(find "$(brew --prefix molten-vk)/" -name MoltenVK_icd.json | head -n 1)
           echo "MoltenVK: $icd"
           export VK_ICD_FILENAMES="$icd" VK_DRIVER_FILES="$icd" MVK_CONFIG_LOG_LEVEL=3
-          "$RUNNER_TEMP/spike/spike" --vulkan optional --shaders "$RUNNER_TEMP/spike" \
+          "$RUNNER_TEMP/spike/spike" --vulkan optional --backend off --shaders "$RUNNER_TEMP/spike" \
             --json "$RUNNER_TEMP/spike/results_moltenvk.json" \
             --mesh blob:16000 --mesh boxes --mesh obj:tests/data/frog_legs.obj --mesh obj:tests/data/extruder_idler.obj \
             --mesh blob:200000 2>&1 | tee "$RUNNER_TEMP/spike/results_moltenvk.txt"
@@ -378,7 +379,7 @@ jobs:
           MSYS2_ARG_CONV_EXCL: '*'
         run: |
           tmp=$(cygpath -m "$RUNNER_TEMP")
-          "$tmp/spike/spike" --vulkan off --wgpu-backend dx12-dxc --shaders "$tmp/spike" --json "$tmp/spike/results_dxc.json" \
+          "$tmp/spike/spike" --vulkan off --wgpu-backend dx12-dxc --backend off --shaders "$tmp/spike" --json "$tmp/spike/results_dxc.json" \
             --mesh blob:16000 --mesh boxes --mesh obj:tests/data/frog_legs.obj --mesh obj:tests/data/extruder_idler.obj \
             --mesh blob:200000 2>&1 | tee "$tmp/spike/results_dxc.txt"
 
@@ -494,14 +495,29 @@ jobs:
             "/I$out", '/Isrc', '/Isrc\libslic3r', '/Ideps_src', '/Ideps_src\libigl', "/I$env:EIGEN_DIR", "/I$vcpkg\include",
             "/I$env:RUNNER_TEMP\headers", "/I$wgpu\include",
             'tools\compute-spike\vulkan-occluded-rays\spike.cpp', 'src\libslic3r\Compute\OccludedRays.cpp',
-            'src\libslic3r\TriangleSetSampling.cpp', 'tools\compute-spike\wgpu-occluded-rays\wgpu_runner.cpp',
+            'src\libslic3r\TriangleSetSampling.cpp', 'src\libslic3r\Compute\WgpuBackend.cpp',
+            'tools\compute-spike\wgpu-occluded-rays\wgpu_runner.cpp',
             "/Fo$out\", "/Fe$out\spike.exe", '/link', "/LIBPATH:$vcpkg\lib", 'tbb12.lib', 'vulkan-1.lib', "$wgpu\lib\wgpu_native.dll.lib"
           )
           & $compiler @arguments
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # The application links wgpu's static library, with the system libraries cmake/modules/WgpuNative.cmake
+          # lists. The same objects are linked that way here and run on one mesh; trouble with it is a warning,
+          # so that it does not take the comparison below with it.
+          $system = 'd3dcompiler', 'ws2_32', 'userenv', 'bcrypt', 'ntdll', 'opengl32', 'propsys', 'runtimeobject', 'oleaut32', 'ole32', 'user32', 'gdi32' |
+            ForEach-Object { "$_.lib" }
+          & link.exe /nologo "/OUT:$out\spike_static.exe" (Get-ChildItem "$out\*.obj").FullName "/LIBPATH:$vcpkg\lib" tbb12.lib vulkan-1.lib `
+            "$wgpu\lib\wgpu_native.lib" @system
+          $static = if ($LASTEXITCODE) { 'did not link' } else {
+            Copy-Item "$vcpkg\bin\tbb12.dll", "$vcpkg\bin\vulkan-1.dll" $out
+            & "$out\spike_static.exe" --vulkan off --wgpu-backend dx12 --shaders $out --mesh boxes | Out-Host
+            if ($LASTEXITCODE) { "linked, and failed with $LASTEXITCODE" } else { 'linked and ran' }
+          }
+          "wgpu's static library: $static" | Tee-Object "$out\results_static_link.txt"
+          if ($static -ne 'linked and ran') { Write-Host "::warning::wgpu's static library $static" }
+          $global:LASTEXITCODE = 0
           Copy-Item "$vcpkg\bin\tbb12.dll", "$vcpkg\bin\vulkan-1.dll", "$wgpu\lib\wgpu_native.dll", `
-            "$env:RUNNER_TEMP\dxc\bin\${{ matrix.arch }}\dxcompiler.dll", "$env:RUNNER_TEMP\dxc\bin\${{ matrix.arch }}\dxil.dll", `
-            tools\compute-spike\wgpu-occluded-rays\occluded_f32.wgsl $out
+            "$env:RUNNER_TEMP\dxc\bin\${{ matrix.arch }}\dxcompiler.dll", "$env:RUNNER_TEMP\dxc\bin\${{ matrix.arch }}\dxil.dll" $out
 
       - name: Compare the wgpu shader on Direct3D 12 with the CPU code (FXC)
         timeout-minutes: 20
@@ -519,7 +535,7 @@ jobs:
         timeout-minutes: 20
         run: |
           $out = "$env:RUNNER_TEMP\spike"
-          & "$out\spike.exe" --vulkan off --wgpu-backend dx12-dxc --shaders $out --json "$out\results_dxc.json" `
+          & "$out\spike.exe" --vulkan off --wgpu-backend dx12-dxc --backend off --shaders $out --json "$out\results_dxc.json" `
             --mesh blob:16000 --mesh boxes --mesh obj:tests/data/frog_legs.obj --mesh obj:tests/data/extruder_idler.obj `
             --mesh blob:200000 | Tee-Object "$out\results_dxc.txt"
           exit $LASTEXITCODE

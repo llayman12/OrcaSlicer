@@ -45,8 +45,9 @@ code, and the shader that repeats its operations one by one then differs from it
 (`docs/compute-backend/SPIKE_ARM64.md`).
 
 With `WGPU_DIR` set to an unpacked [wgpu-native](https://github.com/gfx-rs/wgpu-native) release, `build.sh`
-also builds in the WGSL translation of the single-precision shader, and the program runs it through wgpu beside
-the Vulkan one. See `../wgpu-occluded-rays/README.md`.
+also builds in the WGSL translation of the single-precision shader and libslic3r's wgpu backend. The program
+then runs the WGSL shader through wgpu beside the Vulkan one, and the backend on the query of the op. See
+`../wgpu-occluded-rays/README.md`.
 
 `.github/workflows/compute_spike_vulkan.yml` runs this on Mesa's software driver with GCC and with Clang, for
 x86-64 and for arm64. It also runs both shaders on SwiftShader, and the WGSL shader on macOS runners, on Metal, and on

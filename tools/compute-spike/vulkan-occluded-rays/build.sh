@@ -6,7 +6,7 @@
 # choose the tools, SPIKE_CXXFLAGS for more include paths, and SPIKE_LIBS to replace "-ltbb -lvulkan".
 #
 # With WGPU_DIR set to an unpacked wgpu-native release (the folder that holds include/ and lib/), the spike also
-# runs ../wgpu-occluded-rays/occluded_f32.wgsl through wgpu.
+# runs the WGSL shader of src/libslic3r/Compute/OccludedRaysWgsl.hpp through wgpu, and libslic3r's wgpu backend.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -33,8 +33,8 @@ done
 wgpu_sources=()
 wgpu_libs=()
 if [ -n "${WGPU_DIR:-}" ]; then
-    cp "$here/../wgpu-occluded-rays/occluded_f32.wgsl" "$out/"
-    wgpu_sources=(-DSPIKE_WGPU -isystem "$WGPU_DIR/include" "$here/../wgpu-occluded-rays/wgpu_runner.cpp")
+    wgpu_sources=(-DSPIKE_WGPU -isystem "$WGPU_DIR/include" "$here/../wgpu-occluded-rays/wgpu_runner.cpp"
+                  "$root/src/libslic3r/Compute/WgpuBackend.cpp")
     # What the static library needs from the system: the libraries its shared build is linked to.
     case "$(uname -s)" in
     Darwin)
