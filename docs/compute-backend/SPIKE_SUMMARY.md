@@ -81,9 +81,11 @@ counted. They do not say what a current GPU gains.
   GPU. It ran on the Apple Silicon runner.
 - Negative volumes, and the written derivation of the bounds.
 
-## What bears on the choice of API
+## The choice of API
 
-The choice is open. What the runs add to it:
+The backend is built on wgpu, with the shader in WGSL. That was decided on 2026-12-08, after the run on the
+Intel GPU, and it makes wgpu-native a dependency of a build with GPU compute. What the runs said about the
+choice:
 
 - One WGSL shader ran correctly on the native API of each system: Vulkan, Metal and Direct3D 12. With Vulkan
   used directly, macOS needs MoltenVK, which ran on one of the two Mac runners and aborted on the other, in a
