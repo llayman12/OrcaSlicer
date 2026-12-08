@@ -39,11 +39,14 @@ EIGEN_DIR=/path/to/eigen-5.0.1 GLSLANG=glslangValidator tools/compute-spike/vulk
 not look for one; both are for a build with wgpu.
 `--margins 0,16` sets the error margins the single-precision shader is run with, and `--json FILE` writes the
 numbers. The exit status is 0 when every answer that has to equal the CPU's does: all of the double-precision
-shader's, and those the single-precision shader gives at a margin of 16 or more.
+shader's, and those the single-precision shader gives at a margin of 16 or more. `--mirror report` takes the
+double-precision shader out of that: on arm64 the compiler fuses multiplications and additions of the CPU
+code, and the shader that repeats its operations one by one then differs from it (`docs/compute-backend/SPIKE_ARM64.md`).
 
 With `WGPU_DIR` set to an unpacked [wgpu-native](https://github.com/gfx-rs/wgpu-native) release, `build.sh`
 also builds in the WGSL translation of the single-precision shader, and the program runs it through wgpu beside
 the Vulkan one. See `../wgpu-occluded-rays/README.md`.
 
-`.github/workflows/compute_spike_vulkan.yml` runs this on Mesa's software driver with GCC and with Clang, and
-on a macOS runner, where the Vulkan shader runs on Metal through MoltenVK.
+`.github/workflows/compute_spike_vulkan.yml` runs this on Mesa's software driver with GCC and with Clang, for
+x86-64 and for arm64. It also runs the WGSL shader on a macOS runner, on Metal, and on Windows runners, on
+Direct3D 12.

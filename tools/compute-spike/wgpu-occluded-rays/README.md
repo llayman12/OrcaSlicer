@@ -27,8 +27,9 @@ WGPU_DIR=/path/to/wgpu-linux-x86_64-release tools/compute-spike/vulkan-occluded-
 ```
 
 wgpu uses one backend: Vulkan on Linux, Metal on macOS and Direct3D 12 on Windows, or the one
-`--wgpu-backend vulkan|metal|dx12` names. On Linux `--device NAME` therefore picks the same device for both
-shaders. For each margin the program prints a line for the WGSL shader with the rays it left to the CPU code,
+`--wgpu-backend vulkan|metal|dx12|dx12-dxc` names. `dx12` compiles the shader with FXC, which is part of
+Windows, and `dx12-dxc` with DXC, whose `dxcompiler.dll` and `dxil.dll` have to be beside the program. On Linux
+`--device NAME` therefore picks the same device for both shaders. For each margin the program prints a line for the WGSL shader with the rays it left to the CPU code,
 its wrong answers, and the number of rays whose state is not the Vulkan shader's.
 
 On macOS the libraries come from Homebrew, and the build takes their paths from two variables:
@@ -45,3 +46,18 @@ CXX=clang++ SPIKE_CXXFLAGS="-isystem $(brew --prefix)/include" SPIKE_LIBS="-L$(b
 
 `--vulkan off` runs the WGSL shader alone. With MoltenVK installed and `VK_ICD_FILENAMES` pointing at its
 `MoltenVK_icd.json`, the Vulkan shader runs on Metal as well and the two are compared.
+
+On Windows the same script builds in an MSYS2 UCRT64 shell, against the `gnu` release of wgpu-native, whose
+`wgpu_native.dll` it copies beside the program:
+
+```bash
+pacman -S --needed unzip mingw-w64-ucrt-x86_64-{gcc,tbb,boost,cereal,openssl,glslang,vulkan-headers,vulkan-loader}
+```
+
+```bash
+SPIKE_CXXFLAGS="-D_USE_MATH_DEFINES -DNOMINMAX" SPIKE_LIBS="-ltbb12 -lvulkan-1" \
+  EIGEN_DIR=/path/to/eigen-5.0.1 WGPU_DIR=/path/to/wgpu-windows-x86_64-gnu-release \
+  tools/compute-spike/vulkan-occluded-rays/build.sh /tmp/spike
+```
+
+The workflow also builds the program with Visual Studio's clang-cl and cl, by a compiler command of its own.

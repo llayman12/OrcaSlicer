@@ -387,16 +387,21 @@ jobs:
           if-no-files-found: error
 
   # The same on Direct3D 12 with the CPU code built by the compilers of OrcaSlicer's Windows build: Visual
-  # Studio's clang-cl, which builds the releases, and cl.
+  # Studio's clang-cl, which builds the releases for x64 and for arm64, and cl.
   direct3d-vs:
-    name: wgpu on Direct3D 12, CPU code by ${{ matrix.compiler }} (${{ matrix.runner }})
+    name: wgpu on Direct3D 12, CPU code by ${{ matrix.compiler }} (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        runner: [windows-2025]
-        compiler: [clang-cl, cl]
+        include:
+          - { runner: windows-2025, arch: x64, compiler: clang-cl, vcvars: vcvars64.bat, llvm: x64, wgpu: x86_64,
+              wgpu_sha256: 7e67d7445c42aeb85e30f88930fd8d7d83ee769e3390aeb1ada75ebf3cf78132 }
+          - { runner: windows-2025, arch: x64, compiler: cl, vcvars: vcvars64.bat, llvm: x64, wgpu: x86_64,
+              wgpu_sha256: 7e67d7445c42aeb85e30f88930fd8d7d83ee769e3390aeb1ada75ebf3cf78132 }
+          - { runner: windows-11-vs2026-arm, arch: arm64, compiler: clang-cl, vcvars: vcvarsarm64.bat, llvm: ARM64,
+              wgpu: aarch64, wgpu_sha256: 4a876421a8c1e5fe72f849b3722214280fe485cb1c56f77f8b0c82414be5b29f }
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -414,7 +419,7 @@ jobs:
       # MSYS2, which has them as packages; they are copied out, away from the headers of its own compiler.
       - name: Install the libraries
         run: |
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --triplet x64-windows tbb cereal vulkan-headers vulkan-loader
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --triplet ${{ matrix.arch }}-windows tbb cereal vulkan-headers vulkan-loader
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:MSYSTEM = 'UCRT64'
           C:\msys64\usr\bin\bash.exe -lc 'pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-boost mingw-w64-ucrt-x86_64-openssl'
@@ -424,8 +429,8 @@ jobs:
 
       - name: Fetch Eigen, wgpu-native and the DirectX Shader Compiler
         env:
-          WGPU_NATIVE_URL: https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-windows-x86_64-msvc-release.zip
-          WGPU_NATIVE_SHA256: 7e67d7445c42aeb85e30f88930fd8d7d83ee769e3390aeb1ada75ebf3cf78132
+          WGPU_NATIVE_URL: https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-windows-${{ matrix.wgpu }}-msvc-release.zip
+          WGPU_NATIVE_SHA256: ${{ matrix.wgpu_sha256 }}
           DXC_URL: https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2607/dxc_2026_07_29.zip
           DXC_SHA256: a1dfb116ba3eeae6a1582291b53a8e7bf65ad760676bd3194685c8f7367cd241
         run: |
@@ -445,11 +450,11 @@ jobs:
       - name: Build
         run: |
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+          cmd /c "`"$vs\VC\Auxiliary\Build\${{ matrix.vcvars }}`" >nul && set" | ForEach-Object {
             if ($_ -match '^([^=]+)=(.*)$') { Set-Item "env:$($Matches[1])" $Matches[2] }
           }
           $out   = "$env:RUNNER_TEMP\spike"
-          $vcpkg = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
+          $vcpkg = "$env:VCPKG_INSTALLATION_ROOT\installed\${{ matrix.arch }}-windows"
           $wgpu  = "$env:RUNNER_TEMP\wgpu"
           New-Item -ItemType Directory -Force $out | Out-Null
           # libslic3r.h includes the header CMake generates from libslic3r_version.h.in.
@@ -458,7 +463,9 @@ jobs:
             '#define SLIC3R_VERSION "0"', '#define SoftFever_VERSION "0"', '#define SLIC3R_BUILD_ID "compute-spike"',
             '#define BBL_INTERNAL_TESTING 0', '#define ORCA_CHECK_GCODE_PLACEHOLDERS 0'
           ) | Set-Content "$out\libslic3r_version.h"
-          $compiler = if ('${{ matrix.compiler }}' -eq 'clang-cl') { "$vs\VC\Tools\Llvm\x64\bin\clang-cl.exe" } else { 'cl.exe' }
+          (Get-CimInstance Win32_OperatingSystem).Caption; (Get-CimInstance Win32_Processor).Name
+          (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors; (Get-CimInstance Win32_VideoController).Name
+          $compiler = if ('${{ matrix.compiler }}' -eq 'clang-cl') { "$vs\VC\Tools\Llvm\${{ matrix.llvm }}\bin\clang-cl.exe" } else { 'cl.exe' }
           if ('${{ matrix.compiler }}' -eq 'clang-cl') { & $compiler --version } else { cmd /c "cl 2>&1" | Select-Object -First 1 }
           # The optimization and the floating-point model of the Release build: /O2 and the default /fp:precise.
           $arguments = @(
@@ -473,7 +480,7 @@ jobs:
           & $compiler @arguments
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item "$vcpkg\bin\tbb12.dll", "$vcpkg\bin\vulkan-1.dll", "$wgpu\lib\wgpu_native.dll", `
-            "$env:RUNNER_TEMP\dxc\bin\x64\dxcompiler.dll", "$env:RUNNER_TEMP\dxc\bin\x64\dxil.dll", `
+            "$env:RUNNER_TEMP\dxc\bin\${{ matrix.arch }}\dxcompiler.dll", "$env:RUNNER_TEMP\dxc\bin\${{ matrix.arch }}\dxil.dll", `
             tools\compute-spike\wgpu-occluded-rays\occluded_f32.wgsl $out
 
       - name: Compare the wgpu shader on Direct3D 12 with the CPU code (FXC)
@@ -510,7 +517,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
-          name: compute-spike-direct3d-${{ matrix.compiler }}-${{ matrix.runner }}-${{ github.sha }}
+          name: compute-spike-direct3d-${{ matrix.compiler }}-${{ matrix.arch }}-${{ github.sha }}
           path: ${{ runner.temp }}/spike/results*
           retention-days: 30
           if-no-files-found: error
