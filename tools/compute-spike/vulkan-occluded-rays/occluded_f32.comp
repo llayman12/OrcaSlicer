@@ -8,6 +8,10 @@
 //
 // The bound of a sum of products is kappa times the same sum over the absolute values, with
 // kappa = margin * 2^-24. A margin of 8 covers the operations below, and 16 leaves a factor of two.
+//
+// No value here is an infinity or a NaN, because a device need not keep either: Vulkan lets it assume there are
+// none unless the shader asks otherwise, and WGSL always does. FAR stands in for "no hit" and TINY guards the one
+// division by an input. Both are sized for meshes and ray origins within a million units of the origin.
 
 layout(local_size_x = 64) in;
 
@@ -41,6 +45,11 @@ const int UNCERTAIN    = 2;
 const float EPS_BELOW = 0.999999e-6;
 const float EPS_ABOVE = 1.000001e-6;
 
+// Farther than any hit.
+const float FAR  = 1e30;
+// A direction component smaller than this is zero or left to the CPU code.
+const float TINY = 1e-20;
+
 // The cross product of two vectors of absolute values, with every term added: the size of what cross() rounds.
 vec3 abs_cross(vec3 a, vec3 b)
 {
@@ -53,24 +62,28 @@ void main()
     if (ray >= params.ray_count)
         return;
 
-    const vec3  origin = rays[2u * ray].xyz;
-    const vec3  dir    = rays[2u * ray + 1u].xyz;
-    const float kappa  = params.kappa;
-    const float INF = uintBitsToFloat(0x7F800000u);
+    const vec3  origin  = rays[2u * ray].xyz;
+    const vec3  dir     = rays[2u * ray + 1u].xyz;
+    const float kappa   = params.kappa;
+    const vec3  abs_dir = abs(dir);
     // A ray along an axis plane stays between two faces of a box or outside them, at every distance. Every
     // sample on a face that is square to an axis casts such rays: a fifth of its directions lie in its plane.
-    const bvec3 along    = equal(dir, vec3(0.0));
-    const vec3  inv_dir  = mix(1.0 / dir, vec3(0.0), along);
+    const bvec3 along   = equal(dir, vec3(0.0));
+    // No direction at all, or a component so small that the distances along it are too large for a float.
+    if (all(along) || lessThan(abs_dir, vec3(TINY)) != along) {
+        states[ray] = UNCERTAIN;
+        return;
+    }
+    const vec3  inv_dir  = 1.0 / mix(dir, vec3(1.0), along);
     const bvec3 negative = lessThan(dir, vec3(0.0));
-    const vec3  abs_dir  = abs(dir);
     // The ray runs in the plane of a face of a box it meets. The CPU code multiplies 0 by infinity there and
     // enters the box or not by which axis it is, so the answer is its to give.
-    bool        in_a_face = all(along);
+    bool        in_a_face = false;
     // The largest distance the nearest certain hit can have.
-    float nearest_hit = INF;
+    float nearest_hit = FAR;
     // The smallest distance at which a triangle may be hit, by what a hit there would mean: the triangle faces
     // the ray (it occludes), faces away, or that cannot be told.
-    float nearest_facing = INF, nearest_away = INF, nearest_unknown = INF;
+    float nearest_facing = FAR, nearest_away = FAR, nearest_unknown = FAR;
 
     uint stack[65];
     int  stack_size = 0;
@@ -80,7 +93,6 @@ void main()
         const Node node     = nodes[node_idx];
 
         // The distances at which the ray enters and leaves the box, pushed apart by their rounding errors.
-        // A NaN fails every comparison, so the box is entered.
         if (any(along)) {
             const bvec3 below = lessThan(origin, node.bmin), above = greaterThan(origin, node.bmax);
             if ((along.x && (below.x || above.x)) || (along.y && (below.y || above.y)) || (along.z && (below.z || above.z)))
@@ -89,8 +101,8 @@ void main()
             if ((along.x && (on_min.x || on_max.x)) || (along.y && (on_min.y || on_max.y)) || (along.z && (on_min.z || on_max.z)))
                 in_a_face = true;
         }
-        const vec3 t_in  = mix((mix(node.bmin, node.bmax, negative) - origin) * inv_dir, vec3(- INF), along);
-        const vec3 t_out = mix((mix(node.bmax, node.bmin, negative) - origin) * inv_dir, vec3(INF), along);
+        const vec3 t_in  = mix((mix(node.bmin, node.bmax, negative) - origin) * inv_dir, vec3(- FAR), along);
+        const vec3 t_out = mix((mix(node.bmax, node.bmin, negative) - origin) * inv_dir, vec3(FAR), along);
         float      enter = t_in.x;
         if (t_in.y > enter) enter = t_in.y;
         if (t_in.z > enter) enter = t_in.z;
@@ -162,9 +174,9 @@ void main()
     int state;
     if (in_a_face)
         state = UNCERTAIN;
-    else if (nearest_hit == INF)
+    else if (nearest_hit == FAR)
         // No certain hit: no hit at all when no triangle may be hit either.
-        state = nearest_facing == INF && nearest_away == INF && nearest_unknown == INF ? NOT_OCCLUDED : UNCERTAIN;
+        state = nearest_facing == FAR && nearest_away == FAR && nearest_unknown == FAR ? NOT_OCCLUDED : UNCERTAIN;
     else {
         // The CPU code may take any of the hits this close to the nearest for the first one.
         const float limit   = nearest_hit * (1.0 + kappa);

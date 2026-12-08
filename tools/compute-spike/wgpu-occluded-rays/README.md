@@ -1,0 +1,31 @@
+# Spike: the occlusion ray cast through wgpu
+
+The single-precision shader of `../vulkan-occluded-rays` in WGSL, run through wgpu. It asks whether the
+shader survives the translation: does wgpu's shader compiler give every ray the state the Vulkan shader gives
+it, and is every answer still the CPU's? It is a spike, not part of OrcaSlicer's build, and it adds no
+dependency to the project. The findings are in `docs/compute-backend/SPIKE_WGPU.md`.
+
+| File | What it is |
+|---|---|
+| `occluded_f32.wgsl` | `occluded_f32.comp` of the Vulkan spike, statement for statement. |
+| `wgpu_runner.cpp` | Runs the shader with [wgpu-native](https://github.com/gfx-rs/wgpu-native), the C library of wgpu. |
+
+There is no program of its own here. The spike program of `../vulkan-occluded-rays` runs both shaders on the
+same rays, so that their states can be compared ray by ray.
+
+## Build and run
+
+Unpack a wgpu-native release (the workflow names the version it uses) and pass its folder to the build of the
+Vulkan spike, with the tools and variables its README lists:
+
+```bash
+WGPU_DIR=/path/to/wgpu-linux-x86_64-release tools/compute-spike/vulkan-occluded-rays/build.sh /tmp/spike
+```
+
+```bash
+/tmp/spike/spike --shaders /tmp/spike --mesh blob:16000 --mesh boxes
+```
+
+wgpu is limited to its Vulkan backend here, so `--device NAME` picks the same device for both shaders. For
+each margin the program prints a line for the WGSL shader with the rays it left to the CPU code, its wrong
+answers, and the number of rays whose state is not the Vulkan shader's.

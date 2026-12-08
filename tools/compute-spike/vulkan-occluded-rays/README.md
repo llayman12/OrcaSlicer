@@ -39,4 +39,8 @@ EIGEN_DIR=/path/to/eigen-5.0.1 GLSLANG=glslangValidator tools/compute-spike/vulk
 numbers. The exit status is 0 when every answer that has to equal the CPU's does: all of the double-precision
 shader's, and those the single-precision shader gives at a margin of 16 or more.
 
+With `WGPU_DIR` set to an unpacked [wgpu-native](https://github.com/gfx-rs/wgpu-native) release, `build.sh`
+also builds in the WGSL translation of the single-precision shader, and the program runs it through wgpu beside
+the Vulkan one. See `../wgpu-occluded-rays/README.md`.
+
 `.github/workflows/compute_spike_vulkan.yml` runs this on Mesa's software driver with GCC and with Clang.

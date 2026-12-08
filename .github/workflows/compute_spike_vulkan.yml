@@ -1,9 +1,10 @@
-name: Compute spike (Vulkan)
+name: Compute spike (Vulkan and wgpu)
 
 # Development workflow of a spike branch of the compute-backend fork; not meant for upstream.
 #
 # Builds tools/compute-spike/vulkan-occluded-rays against libslic3r's sources, runs its shaders on Mesa's
-# software Vulkan driver and fails when a shader answer that has to equal the CPU's does not.
+# software Vulkan driver, directly and through wgpu, and fails when a shader answer that has to equal the CPU's
+# does not.
 on:
   workflow_dispatch:
   push:
@@ -61,6 +62,19 @@ jobs:
           echo "$sha  $RUNNER_TEMP/eigen.zip" | sha256sum -c -
           unzip -q "$RUNNER_TEMP/eigen.zip" -d "$RUNNER_TEMP/eigen"
           echo "EIGEN_DIR=$(echo "$RUNNER_TEMP"/eigen/eigen-*)" >> "$GITHUB_ENV"
+
+      # A prebuilt release for this job only, as above.
+      - name: Fetch wgpu-native
+        env:
+          WGPU_NATIVE_VERSION: v29.0.1.1
+          WGPU_NATIVE_SHA256: 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
+        run: |
+          set -euo pipefail
+          curl -sSL -o "$RUNNER_TEMP/wgpu.zip" \
+            "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU_NATIVE_VERSION/wgpu-linux-x86_64-release.zip"
+          echo "$WGPU_NATIVE_SHA256  $RUNNER_TEMP/wgpu.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$RUNNER_TEMP/wgpu"
+          echo "WGPU_DIR=$RUNNER_TEMP/wgpu" >> "$GITHUB_ENV"
 
       - name: Build
         env:

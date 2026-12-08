@@ -32,6 +32,13 @@
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/TriangleSetSampling.hpp"
 
+// Built with wgpu-native (WGPU_DIR of build.sh), the single-precision shader also runs through wgpu.
+#ifdef SPIKE_WGPU
+#include "../wgpu-occluded-rays/wgpu_runner.hpp"
+#else
+class WgpuRunner;
+#endif
+
 using namespace Slic3r;
 
 namespace {
@@ -786,50 +793,95 @@ void compare_first_hits(Gpu &gpu, const std::vector<uint32_t> &shader, const Sce
 }
 
 // The states occluded_f32.comp gives a ray.
-constexpr int32_t state_occluded = 1, state_uncertain = 2;
+constexpr int32_t state_not_occluded = 0, state_occluded = 1, state_uncertain = 2;
 // The margin the bounds of occluded_f32.comp are derived for, with a factor of two to spare. A wrong answer at
 // this margin or above fails the run; smaller margins are run to show where the wrong answers start.
 constexpr double  sound_margin = 16.;
 
-// The shader that answers in single precision where it is certain of the answer: how many rays does it leave to
-// the CPU code, and is every answer it gives the CPU's?
-void compare_occlusion(Gpu &gpu, const std::vector<uint32_t> &shader, const Scene &scene, const std::string &ray_set,
-                       const Rays &rays, const std::vector<int> &cpu_hits, const std::vector<double> &margins, Report &report)
+struct Tally
 {
-    const std::vector<Buffer> bound{ gpu.make_buffer(gpu_nodes(scene.tree)), gpu.make_buffer(gpu_triangles(scene.mesh)),
-                                     gpu.make_buffer(gpu_rays(rays)), gpu.make_buffer(nullptr, rays.size() * sizeof(int32_t)) };
-    const int32_t            *states = static_cast<const int32_t *>(bound.back().mapped);
+    size_t uncertain = 0;
+    size_t wrong     = 0;
+};
+
+// The rays a shader left to the CPU code, and the answers it gave that are not the CPU's.
+Tally tally(const int32_t *states, const Scene &scene, const Rays &rays, const std::vector<int> &cpu_hits, bool print_wrong)
+{
+    Tally result;
+    for (size_t ray = 0; ray < rays.size(); ++ray) {
+        if (states[ray] == state_uncertain)
+            ++result.uncertain;
+        else if (states[ray] != (occluded(scene.mesh, cpu_hits[ray], rays.directions[ray]) ? state_occluded : state_not_occluded)
+                 && ++result.wrong <= 3 && print_wrong)
+            std::printf("    ray %zu: shader state %d, CPU triangle %d, %s\n", ray, states[ray], cpu_hits[ray],
+                        describe_ray(rays, ray).c_str());
+    }
+    return result;
+}
+
+// The shader that answers in single precision where it is certain of the answer: how many rays does it leave to
+// the CPU code, and is every answer it gives the CPU's? With `wgpu`, the same for its WGSL translation, and
+// whether the two give every ray the same state.
+void compare_occlusion(Gpu &gpu, const std::vector<uint32_t> &shader, WgpuRunner *wgpu, const Scene &scene,
+                       const std::string &ray_set, const Rays &rays, const std::vector<int> &cpu_hits,
+                       const std::vector<double> &margins, Report &report)
+{
+    const std::vector<GpuNode> nodes     = gpu_nodes(scene.tree);
+    const std::vector<GpuVec4> triangles = gpu_triangles(scene.mesh);
+    const std::vector<GpuVec4> packed    = gpu_rays(rays);
+    const std::vector<Buffer>  bound{ gpu.make_buffer(nodes), gpu.make_buffer(triangles), gpu.make_buffer(packed),
+                                      gpu.make_buffer(nullptr, rays.size() * sizeof(int32_t)) };
+    const int32_t             *states = static_cast<const int32_t *>(bound.back().mapped);
+#ifdef SPIKE_WGPU
+    std::vector<int32_t> wgsl_states;
+    if (wgpu != nullptr)
+        wgpu->set_scene(nodes.data(), nodes.size() * sizeof(GpuNode), triangles.data(), triangles.size() * sizeof(GpuVec4),
+                        packed.data(), packed.size() * sizeof(GpuVec4), uint32_t(rays.size()));
+#endif
     for (const double margin : margins) {
         struct
         {
             float    kappa;
             uint32_t ray_count;
         } params{ float(margin * 0x1p-24), uint32_t(rays.size()) };
+        // No valid state, so that a ray the shader does not write shows.
         std::memset(bound.back().mapped, 0xFF, rays.size() * sizeof(int32_t));
         const double gpu_seconds = gpu.run(shader, bound, &params, sizeof(params), uint32_t(rays.size()));
-
-        size_t uncertain = 0, wrong = 0;
-        for (size_t ray = 0; ray < rays.size(); ++ray) {
-            if (states[ray] == state_uncertain)
-                ++uncertain;
-            else if ((states[ray] == state_occluded) != occluded(scene.mesh, cpu_hits[ray], rays.directions[ray])
-                     && ++wrong <= 3 && margin >= sound_margin)
-                std::printf("    ray %zu: shader state %d, CPU triangle %d, %s\n", ray, states[ray], cpu_hits[ray],
-                            describe_ray(rays, ray).c_str());
-        }
+        const Tally  glsl        = tally(states, scene, rays, cpu_hits, margin >= sound_margin);
         std::printf("  %-22s float32, margin %5g: %8.4f%% of the rays left to the CPU, %zu wrong answers (shader %.2f s)\n",
-                    ray_set.c_str(), margin, 100. * double(uncertain) / double(rays.size()), wrong, gpu_seconds);
+                    ray_set.c_str(), margin, 100. * double(glsl.uncertain) / double(rays.size()), glsl.wrong, gpu_seconds);
         std::ostringstream row;
         row << "{\"mesh\": \"" << scene.name << "\", \"triangles\": " << scene.mesh.indices.size() << ", \"rays\": \"" << ray_set
             << "\", \"shader\": \"occluded_f32\", \"margin\": " << margin << ", \"ray_count\": " << rays.size()
-            << ", \"uncertain\": " << uncertain << ", \"wrong\": " << wrong << ", \"shader_seconds\": " << gpu_seconds << "}";
+            << ", \"uncertain\": " << glsl.uncertain << ", \"wrong\": " << glsl.wrong << ", \"shader_seconds\": " << gpu_seconds
+            << "}";
         report.add(row.str());
-        report.all_same = report.all_same && (wrong == 0 || margin < sound_margin);
+        report.all_same = report.all_same && (glsl.wrong == 0 || margin < sound_margin);
+
+#ifdef SPIKE_WGPU
+        if (wgpu == nullptr)
+            continue;
+        const double wgsl_seconds = wgpu->run(params.kappa, wgsl_states);
+        const Tally  wgsl         = tally(wgsl_states.data(), scene, rays, cpu_hits, margin >= sound_margin);
+        size_t       unlike       = 0;
+        for (size_t ray = 0; ray < rays.size(); ++ray)
+            unlike += wgsl_states[ray] != states[ray];
+        std::printf("  %-22s through wgpu,    %5g: %8.4f%% of the rays left to the CPU, %zu wrong answers, %zu states "
+                    "unlike the Vulkan shader's (shader %.2f s)\n",
+                    ray_set.c_str(), margin, 100. * double(wgsl.uncertain) / double(rays.size()), wgsl.wrong, unlike, wgsl_seconds);
+        std::ostringstream wgsl_row;
+        wgsl_row << "{\"mesh\": \"" << scene.name << "\", \"triangles\": " << scene.mesh.indices.size() << ", \"rays\": \""
+                 << ray_set << "\", \"shader\": \"occluded_f32_wgsl\", \"margin\": " << margin << ", \"ray_count\": " << rays.size()
+                 << ", \"uncertain\": " << wgsl.uncertain << ", \"wrong\": " << wgsl.wrong << ", \"unlike_vulkan\": " << unlike
+                 << ", \"shader_seconds\": " << wgsl_seconds << "}";
+        report.add(wgsl_row.str());
+        report.all_same = report.all_same && (wgsl.wrong == 0 || margin < sound_margin);
+#endif
     }
     gpu.release_buffers();
 }
 
-void run_scene(Gpu &gpu, const std::string &shader_dir, const Scene &scene, size_t sample_count,
+void run_scene(Gpu &gpu, WgpuRunner *wgpu, const std::string &shader_dir, const Scene &scene, size_t sample_count,
                const std::vector<double> &margins, Report &report)
 {
     std::printf("%s: %zu triangles\n", scene.name.c_str(), scene.mesh.indices.size());
@@ -870,7 +922,7 @@ void run_scene(Gpu &gpu, const std::string &shader_dir, const Scene &scene, size
 
     if (! first_hit_f64.empty())
         compare_first_hits(gpu, first_hit_f64, scene, "seam placer", rays, cpu_hits, cpu_seconds, report);
-    compare_occlusion(gpu, occluded_f32, scene, "seam placer", rays, cpu_hits, margins, report);
+    compare_occlusion(gpu, occluded_f32, wgpu, scene, "seam placer", rays, cpu_hits, margins, report);
 
     const Rays aimed = rays_at_vertices_and_edges(scene.mesh, rays.size() / 4);
     start = std::chrono::steady_clock::now();
@@ -878,7 +930,7 @@ void run_scene(Gpu &gpu, const std::string &shader_dir, const Scene &scene, size
     const double           aimed_seconds = seconds_since(start);
     if (! first_hit_f64.empty())
         compare_first_hits(gpu, first_hit_f64, scene, "at vertices and edges", aimed, aimed_hits, aimed_seconds, report);
-    compare_occlusion(gpu, occluded_f32, scene, "at vertices and edges", aimed, aimed_hits, margins, report);
+    compare_occlusion(gpu, occluded_f32, wgpu, scene, "at vertices and edges", aimed, aimed_hits, margins, report);
 }
 
 } // namespace
@@ -925,16 +977,29 @@ int main(int argc, char **argv)
         meshes = { "blob:16000", "boxes" };
 
     try {
-        Gpu    gpu(device);
+        Gpu         gpu(device);
+        WgpuRunner *wgpu = nullptr;
+        std::string wgpu_description;
+#ifdef SPIKE_WGPU
+        std::ifstream wgsl_file(shader_dir + "/occluded_f32.wgsl");
+        if (! wgsl_file)
+            throw std::runtime_error("cannot open " + shader_dir + "/occluded_f32.wgsl");
+        std::ostringstream wgsl;
+        wgsl << wgsl_file.rdbuf();
+        WgpuRunner wgpu_runner(device, wgsl.str());
+        wgpu             = &wgpu_runner;
+        wgpu_description = wgpu_runner.description();
+#endif
         Report report;
         for (const std::string &spec : meshes) {
             Scene scene{ spec, make_mesh(spec), {} };
             scene.tree = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(scene.mesh.vertices, scene.mesh.indices);
-            run_scene(gpu, shader_dir, scene, sample_count, margins, report);
+            run_scene(gpu, wgpu, shader_dir, scene, sample_count, margins, report);
         }
         if (! json_path.empty()) {
             std::ofstream out(json_path);
-            out << "{\"device\": \"" << gpu.properties.deviceName << "\", \"results\": [\n" << report.json.str() << "\n]}\n";
+            out << "{\"device\": \"" << gpu.properties.deviceName << "\", \"wgpu\": \"" << wgpu_description
+                << "\", \"results\": [\n" << report.json.str() << "\n]}\n";
         }
         std::printf("%s\n", report.all_same ? "Every answer the shaders have to get right equals the CPU's." :
                                                 "Some shader answers differ from the CPU's.");
