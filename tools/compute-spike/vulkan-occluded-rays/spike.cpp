@@ -231,7 +231,11 @@ Rays rays_at_vertices_and_edges(const indexed_triangle_set &mesh, size_t count)
         const Vec3f                        target = engine() % 2 == 0 ? a : Vec3f(0.5f * (a + b));
         const Vec3f                        normal = its_face_normal(mesh, face);
         // From outside the surface, up to 60 degrees off the normal.
-        const Vec3f                        offset = normal + 0.9f * Vec3f(unit(engine), unit(engine), unit(engine));
+        // Drawn one statement at a time: compilers differ in the order they evaluate function arguments.
+        const float z = unit(engine);
+        const float y = unit(engine);
+        const float x = unit(engine);
+        const Vec3f offset = normal + 0.9f * Vec3f(x, y, z);
         if (offset.dot(normal) <= 0.1f)
             continue;
         const Vec3f origin = target + (1.f + 4.f * std::abs(unit(engine))) * offset;
