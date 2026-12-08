@@ -759,6 +759,9 @@ struct Report
     std::ostringstream json;
     bool               first    = true;
     bool               all_same = true;
+    // Whether a first hit of the float64 mirror that is not the CPU's fails the run. It is expected where the
+    // compiler fuses a multiplication and an addition of the CPU code into one operation, as it may on arm64.
+    bool               mirror_has_to_agree = true;
 
     void add(const std::string &row)
     {
@@ -848,7 +851,7 @@ void compare_first_hits(Gpu &gpu, const std::vector<uint32_t> &shader, const Sce
         << ", \"different\": " << different << ", \"cpu_seconds\": " << cpu_seconds << ", \"shader_seconds\": " << gpu_seconds
         << "}";
     report.add(row.str());
-    report.all_same = report.all_same && different == 0;
+    report.all_same = report.all_same && (different == 0 || ! report.mirror_has_to_agree);
 }
 
 // The states occluded_f32.comp gives a ray.
@@ -1031,6 +1034,7 @@ int main(int argc, char **argv)
     std::string              shader_dir = ".", device, json_path;
     // "required", "optional" (go on without a Vulkan device) or "off".
     std::string              vulkan = "required";
+    bool                     mirror_has_to_agree = true;
     // The backend of wgpu that belongs to the system.
 #if defined(__APPLE__)
     std::string wgpu_backend = "metal";
@@ -1073,12 +1077,18 @@ int main(int argc, char **argv)
             }
             else if (arg == "--wgpu-backend")
                 wgpu_backend = next();
+            else if (arg == "--mirror") {
+                const std::string mirror = next();
+                if (mirror != "required" && mirror != "report")
+                    throw std::runtime_error("--mirror takes required or report");
+                mirror_has_to_agree = mirror == "required";
+            }
             else
                 throw std::runtime_error("unknown argument " + arg);
         } catch (const std::exception &error) {
             std::fprintf(stderr, "error: %s\nusage: spike [--shaders DIR] [--mesh blob:<triangles>|boxes|obj:<path>]... "
                                  "[--samples N] [--margins M,M,...] [--device NAME] [--json FILE] [--vulkan required|optional|off] "
-                                 "[--wgpu-backend vulkan|metal|dx12|dx12-dxc]\n", error.what());
+                                 "[--wgpu-backend vulkan|metal|dx12|dx12-dxc] [--mirror required|report]\n", error.what());
             return 2;
         }
     }
@@ -1110,6 +1120,7 @@ int main(int argc, char **argv)
         if (gpu == nullptr && wgpu == nullptr)
             throw std::runtime_error("no Vulkan device and no wgpu: nothing to run");
         Report report;
+        report.mirror_has_to_agree = mirror_has_to_agree;
         for (const std::string &spec : meshes) {
             Scene scene{ spec, make_mesh(spec), {} };
             scene.tree = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(scene.mesh.vertices, scene.mesh.indices);

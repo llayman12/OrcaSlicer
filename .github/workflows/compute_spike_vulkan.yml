@@ -35,14 +35,21 @@ jobs:
       matrix:
         # The CPU code is the reference, so it is built by both compilers and for both processors. An arm64
         # processor can multiply and add in one instruction with one rounding, and a compiler may use that where
-        # the source has two operations ("contraction"); the last two builds forbid it, to show what it changes.
+        # the source has two operations ("contraction"). The double-precision shader that mirrors the CPU code
+        # operation by operation then no longer gives its answers, which those builds report and do not fail on.
+        # The builds after them forbid contraction, to show what it changes, and the last also keeps Eigen from
+        # using the instruction itself.
         include:
-          - { id: x86_64-g++, runner: ubuntu-24.04, cxx: g++, wgpu: x86_64 }
-          - { id: x86_64-clang++, runner: ubuntu-24.04, cxx: clang++, wgpu: x86_64 }
-          - { id: arm64-g++, runner: ubuntu-24.04-arm, cxx: g++, wgpu: aarch64 }
-          - { id: arm64-clang++, runner: ubuntu-24.04-arm, cxx: clang++, wgpu: aarch64 }
-          - { id: arm64-g++-no-contraction, runner: ubuntu-24.04-arm, cxx: g++, wgpu: aarch64, flags: -ffp-contract=off }
-          - { id: arm64-clang++-no-contraction, runner: ubuntu-24.04-arm, cxx: clang++, wgpu: aarch64, flags: -ffp-contract=off }
+          - { id: x86_64-g++, runner: ubuntu-24.04, cxx: g++, wgpu: x86_64, mirror: required }
+          - { id: x86_64-clang++, runner: ubuntu-24.04, cxx: clang++, wgpu: x86_64, mirror: required }
+          - { id: arm64-g++, runner: ubuntu-24.04-arm, cxx: g++, wgpu: aarch64, mirror: report }
+          - { id: arm64-clang++, runner: ubuntu-24.04-arm, cxx: clang++, wgpu: aarch64, mirror: report }
+          - { id: arm64-g++-no-contraction, runner: ubuntu-24.04-arm, cxx: g++, wgpu: aarch64, mirror: required,
+              flags: -ffp-contract=off }
+          - { id: arm64-clang++-no-contraction, runner: ubuntu-24.04-arm, cxx: clang++, wgpu: aarch64, mirror: required,
+              flags: -ffp-contract=off }
+          - { id: arm64-g++-no-contraction-scalar-eigen, runner: ubuntu-24.04-arm, cxx: g++, wgpu: aarch64,
+              mirror: required, flags: -ffp-contract=off -DEIGEN_DONT_VECTORIZE }
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -102,7 +109,8 @@ jobs:
       - name: Compare the shaders with the CPU code
         run: |
           set -o pipefail
-          "$RUNNER_TEMP/spike/spike" --shaders "$RUNNER_TEMP/spike" --json "$RUNNER_TEMP/spike/results.json" \
+          "$RUNNER_TEMP/spike/spike" --mirror ${{ matrix.mirror }} --shaders "$RUNNER_TEMP/spike" \
+            --json "$RUNNER_TEMP/spike/results.json" \
             --mesh blob:16000 --mesh boxes --mesh obj:tests/data/frog_legs.obj --mesh obj:tests/data/extruder_idler.obj \
             --mesh blob:200000 | tee "$RUNNER_TEMP/spike/results.txt"
 
@@ -287,7 +295,7 @@ jobs:
         run: |
           pacman -Sy --noconfirm --needed unzip \
             mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-tbb mingw-w64-ucrt-x86_64-boost \
-            mingw-w64-ucrt-x86_64-cereal mingw-w64-ucrt-x86_64-glslang \
+            mingw-w64-ucrt-x86_64-cereal mingw-w64-ucrt-x86_64-openssl mingw-w64-ucrt-x86_64-glslang \
             mingw-w64-ucrt-x86_64-vulkan-headers mingw-w64-ucrt-x86_64-vulkan-loader
 
       - name: Fetch the Eigen release that deps/Eigen pins
