@@ -49,5 +49,5 @@ also builds in the WGSL translation of the single-precision shader, and the prog
 the Vulkan one. See `../wgpu-occluded-rays/README.md`.
 
 `.github/workflows/compute_spike_vulkan.yml` runs this on Mesa's software driver with GCC and with Clang, for
-x86-64 and for arm64. It also runs the WGSL shader on a macOS runner, on Metal, and on Windows runners, on
-Direct3D 12.
+x86-64 and for arm64. It also runs both shaders on SwiftShader, and the WGSL shader on macOS runners, on Metal, and on
+Windows runners, on Direct3D 12.

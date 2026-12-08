@@ -511,12 +511,11 @@ jobs:
             --mesh blob:200000 | Tee-Object "$out\results.txt"
           exit $LASTEXITCODE
 
-      # On arm64 wgpu found no adapter with DXC; its debug messages say why a backend did not start.
+      # Not on arm64: the libraries the DXC release has for arm64 are ARM64EC images, which a native arm64
+      # program cannot load (Windows error 193), so wgpu finds no adapter there.
       - name: The same with the DXC shader compiler
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.arch == 'x64' }}
         timeout-minutes: 20
-        env:
-          SPIKE_WGPU_LOG: ${{ matrix.arch == 'arm64' && 'debug' || '' }}
         run: |
           $out = "$env:RUNNER_TEMP\spike"
           & "$out\spike.exe" --vulkan off --wgpu-backend dx12-dxc --shaders $out --json "$out\results_dxc.json" `

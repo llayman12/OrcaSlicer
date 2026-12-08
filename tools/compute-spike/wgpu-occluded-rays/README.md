@@ -28,7 +28,9 @@ WGPU_DIR=/path/to/wgpu-linux-x86_64-release tools/compute-spike/vulkan-occluded-
 
 wgpu uses one backend: Vulkan on Linux, Metal on macOS and Direct3D 12 on Windows, or the one
 `--wgpu-backend vulkan|metal|dx12|dx12-dxc` names. `dx12` compiles the shader with FXC, which is part of
-Windows, and `dx12-dxc` with DXC, whose `dxcompiler.dll` and `dxil.dll` have to be beside the program. On Linux
+Windows, and `dx12-dxc` with DXC, whose `dxcompiler.dll` and `dxil.dll` have to be beside the program. That works
+on x64 only: the libraries the DXC release has for arm64 are ARM64EC images, which a native arm64 program cannot
+load. On Linux
 `--device NAME` therefore picks the same device for both shaders. For each margin the program prints a line for the WGSL shader with the rays it left to the CPU code,
 its wrong answers, and the number of rays whose state is not the Vulkan shader's.
 
