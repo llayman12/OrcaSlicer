@@ -142,4 +142,5 @@ Two cases needed their own handling, and both are common in printed parts:
 - **Speed on a real GPU**, including the upload of 750,000 rays per object and reading the states back.
 - **Drivers other than Mesa's llvmpipe**, on Windows and macOS above all. The single-precision shader is built
   not to depend on them, and that is what a run on each would confirm.
-- **The same shader through wgpu.** It uses nothing WGSL lacks, but it has not been translated or run.
+- **The same shader through wgpu.** Done since: see `SPIKE_WGPU.md`. The shader described here used
+  infinities, which WGSL does not promise, and was rewritten without them; its counts did not change.
