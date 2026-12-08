@@ -10,6 +10,7 @@ on:
   workflow_dispatch:
   push:
     branches:
+      - feature/compute-backend
       - 'spike/**'
     paths:
       - 'tools/compute-spike/**'

@@ -1002,8 +1002,20 @@ void run_scene(Gpu *gpu, WgpuRunner *wgpu, const std::string &shader_dir, const 
             throw std::runtime_error("the rays of the spike are not the rays of Compute::count_occluded_rays()");
         occluded_rays += size_t(count);
     }
-    std::printf("  the op: %zu samples, %zu rays, %zu occluded, %.3f s on the CPU\n", samples.positions.size(), rays.size(),
-                occluded_rays, op_seconds);
+    // A hash of what the op returns: two builds that print the same hash on one machine give the seam placer the
+    // same counts for this mesh.
+    const uint64_t counts_hash = hash_bytes(op_counts.data(), op_counts.size() * sizeof(int), 14695981039346656037ull);
+    char           counts_hash_text[24];
+    std::snprintf(counts_hash_text, sizeof(counts_hash_text), "%016llx", static_cast<unsigned long long>(counts_hash));
+    std::printf("  the op: %zu samples, %zu rays, %zu occluded, counts %s, %.3f s on the CPU\n", samples.positions.size(),
+                rays.size(), occluded_rays, counts_hash_text, op_seconds);
+    {
+        std::ostringstream row;
+        row << "{\"mesh\": \"" << scene.name << "\", \"triangles\": " << scene.mesh.indices.size()
+            << ", \"rays\": \"seam placer\", \"shader\": \"op\", \"samples\": " << op_counts.size() << ", \"counts_hash\": \""
+            << counts_hash_text << "\", \"cpu_seconds\": " << op_seconds << "}";
+        report.add(row.str());
+    }
     // The seconds of the op, which derives the rays as well as casting them.
     report.add(cpu_row(scene, "seam placer", rays, cpu_hits, op_seconds));
 
