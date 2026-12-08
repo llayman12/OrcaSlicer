@@ -112,9 +112,12 @@ WgpuRunner::WgpuRunner(const std::string &backend, const std::string &wanted_ada
         extras.backends = WGPUInstanceBackend_Vulkan;
     else if (backend == "metal")
         extras.backends = WGPUInstanceBackend_Metal;
-    else if (backend == "dx12")
-        extras.backends = WGPUInstanceBackend_DX12;
-    else
+    else if (backend == "dx12" || backend == "dx12-dxc") {
+        // Direct3D 12 takes HLSL, and Windows has two compilers for it: FXC, which comes with Windows and is
+        // wgpu's default, and DXC, whose dxcompiler.dll has to be found beside the program or on the PATH.
+        extras.backends           = WGPUInstanceBackend_DX12;
+        extras.dx12ShaderCompiler = backend == "dx12" ? WGPUDx12Compiler_Fxc : WGPUDx12Compiler_Dxc;
+    } else
         throw std::runtime_error("wgpu: no backend named " + backend);
     extras.flags       = WGPUInstanceFlag_Default;
     WGPUInstanceDescriptor instance_info = WGPU_INSTANCE_DESCRIPTOR_INIT;

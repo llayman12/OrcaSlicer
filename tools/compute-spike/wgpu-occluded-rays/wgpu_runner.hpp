@@ -10,8 +10,8 @@
 class WgpuRunner
 {
 public:
-    // Picks the first adapter of wgpu's `backend` ("vulkan", "metal" or "dx12") whose name holds
-    // `wanted_adapter`, and compiles the WGSL source `wgsl`.
+    // Picks the first adapter of wgpu's `backend` ("vulkan", "metal", "dx12", or "dx12-dxc" for Direct3D 12 with
+    // the DXC shader compiler) whose name holds `wanted_adapter`, and compiles the WGSL source `wgsl`.
     WgpuRunner(const std::string &backend, const std::string &wanted_adapter, const std::string &wgsl);
     ~WgpuRunner();
     WgpuRunner(const WgpuRunner &)            = delete;

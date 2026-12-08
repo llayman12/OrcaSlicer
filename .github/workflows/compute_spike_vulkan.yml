@@ -4,7 +4,8 @@ name: Compute spike (Vulkan and wgpu)
 #
 # Builds tools/compute-spike/vulkan-occluded-rays against libslic3r's sources, runs its shaders on Mesa's
 # software Vulkan driver, directly and through wgpu, and fails when a shader answer that has to equal the CPU's
-# does not. A second job runs the wgpu shader on Metal, on the GPU of a macOS runner.
+# does not. Two more jobs run the wgpu shader on Metal, on the GPU of a macOS runner, and on Direct3D 12, on the
+# software device of a Windows runner.
 on:
   workflow_dispatch:
   push:
@@ -26,14 +27,22 @@ permissions:
 
 jobs:
   parity:
-    name: Shaders against the CPU code (${{ matrix.cxx }})
-    runs-on: ubuntu-24.04
+    name: Shaders against the CPU code (${{ matrix.id }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        # The CPU code is the reference, so it is built by both compilers.
-        cxx: [g++, clang++]
+        # The CPU code is the reference, so it is built by both compilers and for both processors. An arm64
+        # processor can multiply and add in one instruction with one rounding, and a compiler may use that where
+        # the source has two operations ("contraction"); the last two builds forbid it, to show what it changes.
+        include:
+          - { id: x86_64-g++, runner: ubuntu-24.04, cxx: g++, wgpu: x86_64 }
+          - { id: x86_64-clang++, runner: ubuntu-24.04, cxx: clang++, wgpu: x86_64 }
+          - { id: arm64-g++, runner: ubuntu-24.04-arm, cxx: g++, wgpu: aarch64 }
+          - { id: arm64-clang++, runner: ubuntu-24.04-arm, cxx: clang++, wgpu: aarch64 }
+          - { id: arm64-g++-no-contraction, runner: ubuntu-24.04-arm, cxx: g++, wgpu: aarch64, flags: -ffp-contract=off }
+          - { id: arm64-clang++-no-contraction, runner: ubuntu-24.04-arm, cxx: clang++, wgpu: aarch64, flags: -ffp-contract=off }
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -52,6 +61,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libvulkan-dev mesa-vulkan-drivers glslang-tools libtbb-dev libboost-dev libcereal-dev
+          command -v ${{ matrix.cxx }} || sudo apt-get install -y --no-install-recommends clang
 
       - name: Fetch the Eigen release that deps/Eigen pins
         run: |
@@ -67,12 +77,15 @@ jobs:
       - name: Fetch wgpu-native
         env:
           WGPU_NATIVE_VERSION: v29.0.1.1
-          WGPU_NATIVE_SHA256: 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
         run: |
           set -euo pipefail
+          case '${{ matrix.wgpu }}' in
+            x86_64)  sha=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a ;;
+            aarch64) sha=015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a ;;
+          esac
           curl -sSL -o "$RUNNER_TEMP/wgpu.zip" \
-            "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU_NATIVE_VERSION/wgpu-linux-x86_64-release.zip"
-          echo "$WGPU_NATIVE_SHA256  $RUNNER_TEMP/wgpu.zip" | sha256sum -c -
+            "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU_NATIVE_VERSION/wgpu-linux-${{ matrix.wgpu }}-release.zip"
+          echo "$sha  $RUNNER_TEMP/wgpu.zip" | sha256sum -c -
           unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$RUNNER_TEMP/wgpu"
           echo "WGPU_DIR=$RUNNER_TEMP/wgpu" >> "$GITHUB_ENV"
 
@@ -80,8 +93,10 @@ jobs:
         env:
           CXX: ${{ matrix.cxx }}
           GLSLANG: glslangValidator
+          SPIKE_CXXFLAGS: ${{ matrix.flags }}
         run: |
           "$CXX" --version | head -n 1
+          lscpu | grep -E '^(Architecture|Model name|CPU\(s\))'
           tools/compute-spike/vulkan-occluded-rays/build.sh "$RUNNER_TEMP/spike"
 
       - name: Compare the shaders with the CPU code
@@ -95,7 +110,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           {
-            echo '## Shaders against the CPU code (${{ matrix.cxx }})'
+            echo '## Shaders against the CPU code (${{ matrix.id }})'
             echo '```'
             cat "$RUNNER_TEMP/spike/results.txt"
             echo '```'
@@ -105,7 +120,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
-          name: compute-spike-vulkan-${{ matrix.cxx }}-${{ github.sha }}
+          name: compute-spike-vulkan-${{ matrix.id }}-${{ github.sha }}
           path: |
             ${{ runner.temp }}/spike/results.txt
             ${{ runner.temp }}/spike/results.json
@@ -235,6 +250,130 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: compute-spike-metal-${{ matrix.runner }}-${{ github.sha }}
+          path: ${{ runner.temp }}/spike/results*
+          retention-days: 30
+          if-no-files-found: error
+
+  direct3d:
+    name: wgpu on Direct3D 12 (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2025]
+    # MSYS2 as the runner image has it: its GCC builds the spike with the build script of the other jobs.
+    defaults:
+      run:
+        shell: C:\msys64\usr\bin\bash.exe -leo pipefail {0}
+    env:
+      MSYSTEM: UCRT64
+      CHERE_INVOKING: 1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          lfs: 'false'
+          sparse-checkout: |
+            tools/compute-spike
+            src/libslic3r
+            deps_src
+            deps/Eigen
+            tests/data
+
+      # Installed on the runner for this job only; none of it becomes a dependency of OrcaSlicer. The Vulkan
+      # headers and loader are there because the program is one program for both shaders; no Vulkan runs here.
+      - name: Install the compiler, the libraries and the shader compiler
+        run: |
+          pacman -Sy --noconfirm --needed unzip \
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-tbb mingw-w64-ucrt-x86_64-boost \
+            mingw-w64-ucrt-x86_64-cereal mingw-w64-ucrt-x86_64-glslang \
+            mingw-w64-ucrt-x86_64-vulkan-headers mingw-w64-ucrt-x86_64-vulkan-loader
+
+      - name: Fetch the Eigen release that deps/Eigen pins
+        run: |
+          tmp=$(cygpath -m "$RUNNER_TEMP")
+          url=$(grep -oE 'https://[^ ]+\.zip' deps/Eigen/Eigen.cmake)
+          sha=$(grep -oE 'SHA256=[0-9a-f]+' deps/Eigen/Eigen.cmake | cut -d= -f2)
+          curl -sSL -o "$tmp/eigen.zip" "$url"
+          echo "$sha  $tmp/eigen.zip" | sha256sum -c -
+          unzip -q "$tmp/eigen.zip" -d "$tmp/eigen"
+          echo "EIGEN_DIR=$(echo "$tmp"/eigen/eigen-*)" >> "$GITHUB_ENV"
+
+      # Prebuilt releases for this job only, as above: wgpu, and the newer of the two compilers Direct3D has for
+      # its shader language. The older one, FXC, is part of Windows.
+      - name: Fetch wgpu-native and the DirectX Shader Compiler
+        env:
+          WGPU_NATIVE_VERSION: v29.0.1.1
+          WGPU_NATIVE_SHA256: d471e3614733c1d4ddd61bfd19868356477d0d37bf531bf8c6cb64a7f579bd2a
+          DXC_URL: https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2607/dxc_2026_07_29.zip
+          DXC_SHA256: a1dfb116ba3eeae6a1582291b53a8e7bf65ad760676bd3194685c8f7367cd241
+        run: |
+          tmp=$(cygpath -m "$RUNNER_TEMP")
+          curl -sSL -o "$tmp/wgpu.zip" \
+            "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU_NATIVE_VERSION/wgpu-windows-x86_64-gnu-release.zip"
+          echo "$WGPU_NATIVE_SHA256  $tmp/wgpu.zip" | sha256sum -c -
+          unzip -q "$tmp/wgpu.zip" -d "$tmp/wgpu"
+          echo "WGPU_DIR=$tmp/wgpu" >> "$GITHUB_ENV"
+          curl -sSL -o "$tmp/dxc.zip" "$DXC_URL"
+          echo "$DXC_SHA256  $tmp/dxc.zip" | sha256sum -c -
+          # The archive names its files with backslashes, which unzip reports as a warning (status 1).
+          unzip -q "$tmp/dxc.zip" -d "$tmp/dxc" || [ $? -eq 1 ]
+          ls "$tmp/dxc/bin/x64/dxcompiler.dll"
+
+      - name: Build
+        run: |
+          tmp=$(cygpath -m "$RUNNER_TEMP")
+          g++ --version | head -n 1
+          powershell -NoProfile -Command "(Get-CimInstance Win32_OperatingSystem).Caption; (Get-CimInstance Win32_Processor).Name; (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors; (Get-CimInstance Win32_VideoController).Name"
+          ls /ucrt64/lib | grep -iE 'tbb|vulkan' || true
+          GLSLANG=glslang SPIKE_CXXFLAGS="-D_USE_MATH_DEFINES -DNOMINMAX" SPIKE_LIBS="-ltbb12 -lvulkan-1" \
+            tools/compute-spike/vulkan-occluded-rays/build.sh "$tmp/spike"
+          # DXC is found beside the program.
+          cp "$tmp/dxc/bin/x64/dxcompiler.dll" "$tmp/dxc/bin/x64/dxil.dll" "$tmp/spike/"
+
+      # MSYS2 rewrites arguments that look like its own paths; "obj:tests/..." is not to be touched.
+      - name: Compare the wgpu shader on Direct3D 12 with the CPU code (FXC)
+        timeout-minutes: 20
+        env:
+          MSYS2_ARG_CONV_EXCL: '*'
+        run: |
+          tmp=$(cygpath -m "$RUNNER_TEMP")
+          "$tmp/spike/spike" --vulkan off --wgpu-backend dx12 --shaders "$tmp/spike" --json "$tmp/spike/results.json" \
+            --mesh blob:16000 --mesh boxes --mesh obj:tests/data/frog_legs.obj --mesh obj:tests/data/extruder_idler.obj \
+            --mesh blob:200000 2>&1 | tee "$tmp/spike/results.txt"
+
+      - name: The same with the DXC shader compiler
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        env:
+          MSYS2_ARG_CONV_EXCL: '*'
+        run: |
+          tmp=$(cygpath -m "$RUNNER_TEMP")
+          "$tmp/spike/spike" --vulkan off --wgpu-backend dx12-dxc --shaders "$tmp/spike" --json "$tmp/spike/results_dxc.json" \
+            --mesh blob:16000 --mesh boxes --mesh obj:tests/data/frog_legs.obj --mesh obj:tests/data/extruder_idler.obj \
+            --mesh blob:200000 2>&1 | tee "$tmp/spike/results_dxc.txt"
+
+      - name: Publish the results
+        if: ${{ !cancelled() }}
+        run: |
+          tmp=$(cygpath -m "$RUNNER_TEMP")
+          {
+            echo '## The wgpu shader on Direct3D 12 against the CPU code (FXC)'
+            echo '```'
+            cat "$tmp/spike/results.txt" || true
+            echo '```'
+            echo '## With the DXC shader compiler'
+            echo '```'
+            cat "$tmp/spike/results_dxc.txt" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: compute-spike-direct3d-${{ matrix.runner }}-${{ github.sha }}
           path: ${{ runner.temp }}/spike/results*
           retention-days: 30
           if-no-files-found: error

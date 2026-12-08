@@ -1022,8 +1022,12 @@ void run_scene(Gpu *gpu, WgpuRunner *wgpu, const std::string &shader_dir, const 
 
 int main(int argc, char **argv)
 {
-    // Line by line also into a pipe, so that a log shows how far the program got.
+    // Line by line also into a pipe, so that a log shows how far the program got. Windows has no line buffering.
+#ifdef _WIN32
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+#else
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
+#endif
     std::string              shader_dir = ".", device, json_path;
     // "required", "optional" (go on without a Vulkan device) or "off".
     std::string              vulkan = "required";
@@ -1074,7 +1078,7 @@ int main(int argc, char **argv)
         } catch (const std::exception &error) {
             std::fprintf(stderr, "error: %s\nusage: spike [--shaders DIR] [--mesh blob:<triangles>|boxes|obj:<path>]... "
                                  "[--samples N] [--margins M,M,...] [--device NAME] [--json FILE] [--vulkan required|optional|off] "
-                                 "[--wgpu-backend vulkan|metal|dx12]\n", error.what());
+                                 "[--wgpu-backend vulkan|metal|dx12|dx12-dxc]\n", error.what());
             return 2;
         }
     }
