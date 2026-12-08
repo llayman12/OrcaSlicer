@@ -137,10 +137,39 @@ Two cases needed their own handling, and both are common in printed parts:
   second place where rounding would have to match.
 - Negative volumes can stay on the CPU at first: the dispatcher's `suits()` can decline those queries.
 
+## A second Vulkan driver: SwiftShader
+
+Run later, with the shaders as `SPIKE_WGPU.md` left them. SwiftShader is Google's software Vulkan driver, with
+a shader compiler that shares nothing with Mesa's, and the Linux runner image has it as part of Google Chrome
+158 ("SwiftShader Device (Subzero)", Vulkan 1.3). It has no 64-bit floats in shaders, like Metal and like any
+device reached through WGSL, so the double-precision mirror did not run there.
+
+On the same rays and against the same CPU answers as the Mesa run of that job:
+
+| Margin | Seam placer: left to the CPU | wrong | Aimed: left to the CPU | wrong |
+|---|---|---|---|---|
+| 0 | 4 | 0 | 6.9% | 95,584 |
+| 1 | 10 | 0 | 70.3% | 56 |
+| 4 | 32 | 0 | 80.4% | 0 |
+| 16 | 121 | 0 | 89.4% | 0 |
+| 64 | 662 | 0 | 92.2% | 0 |
+| 256 | 3,130 | 0 | 92.5% | 0 |
+
+- The single-precision shader is correct on SwiftShader as well: no wrong answer from a margin of 4 on.
+- The Vulkan shader and its WGSL translation through wgpu gave every ray the same state there too.
+- These counts are, in all 60 combinations of mesh, set of rays and margin, the counts of Direct3D 12 on
+  Windows' software device (`SPIKE_DIRECT3D.md`). Two unrelated software devices agree with each other, and
+  Mesa and Metal each differ from them in about half of the combinations.
+- SwiftShader took five to twelve times as long as Mesa for the cast.
+
 ## Still open
 
 - **Speed on a real GPU**, including the upload of 750,000 rays per object and reading the states back.
 - **Drivers other than Mesa's llvmpipe**, on Windows and macOS above all. The single-precision shader is built
-  not to depend on them, and that is what a run on each would confirm.
+  not to depend on them, and that is what a run on each would confirm. Done since for SwiftShader, above, and
+  for Metal and Direct3D 12, on hosted runners: see `SPIKE_METAL.md` and `SPIKE_DIRECT3D.md`. An Intel, AMD
+  or NVIDIA GPU with its vendor's driver is still missing.
+- **CPU code built for arm64.** Done since: see `SPIKE_ARM64.md`. The double-precision shader does not equal
+  the CPU code there, and the single-precision one with bounds still does.
 - **The same shader through wgpu.** Done since: see `SPIKE_WGPU.md`. The shader described here used
   infinities, which WGSL does not promise, and was rewritten without them; its counts did not change.

@@ -87,7 +87,7 @@ Not measured, and what the choice rests on:
 - **wgpu's other backends.** On macOS wgpu translates the shader for Metal and on Windows for Direct3D 12,
   and Apple's and Microsoft's compilers then build it. Those compilers may reorder arithmetic in ways Mesa
   does not. The error bounds are meant to make that harmless, and only a run on those systems shows it.
-  Metal has been run since, on one machine: see `SPIKE_METAL.md`.
+  Both have been run since, on hosted runners: see `SPIKE_METAL.md` and `SPIKE_DIRECT3D.md`.
 - **Speed.** On a real GPU, with the upload of the rays and the copy of the states.
 - **The dependency.** wgpu-native is a Rust library under the MIT and Apache 2.0 licences, with prebuilt
   releases for Linux, macOS and Windows on x86-64 and arm64. Its Linux shared library is 9 MB, and linking it
@@ -99,6 +99,7 @@ Not measured, and what the choice rests on:
 ## Still open
 
 - Everything `SPIKE_VULKAN.md` lists: a real GPU, other drivers, negative volumes, the derivation of the bounds.
-- wgpu on Apple's own GPUs and on Direct3D 12. Metal on an Intel Mac is in `SPIKE_METAL.md`.
+- wgpu on Apple's own GPUs. Metal on an Intel Mac is in `SPIKE_METAL.md`, Direct3D 12 on Windows' software
+  device in `SPIKE_DIRECT3D.md`, and arm64 CPU code in `SPIKE_ARM64.md`.
 - A device may treat the smallest floats (denormals) as zero. The shader's test for a tiny direction component
   sits far above that range, but the port is safer sorting such rays out on the CPU before the upload.
