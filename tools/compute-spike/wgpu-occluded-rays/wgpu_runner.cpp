@@ -117,6 +117,8 @@ WgpuRunner::WgpuRunner(const std::string &backend, const std::string &wanted_ada
         // wgpu's default, and DXC, whose dxcompiler.dll has to be found beside the program or on the PATH.
         extras.backends           = WGPUInstanceBackend_DX12;
         extras.dx12ShaderCompiler = backend == "dx12" ? WGPUDx12Compiler_Fxc : WGPUDx12Compiler_Dxc;
+        // Named, because without a name wgpu looks for a DXC linked into it, which the release does not have.
+        extras.dxcPath            = { "dxcompiler.dll", WGPU_STRLEN };
     } else
         throw std::runtime_error("wgpu: no backend named " + backend);
     extras.flags       = WGPUInstanceFlag_Default;

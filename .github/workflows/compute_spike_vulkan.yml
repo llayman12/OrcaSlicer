@@ -385,3 +385,132 @@ jobs:
           path: ${{ runner.temp }}/spike/results*
           retention-days: 30
           if-no-files-found: error
+
+  # The same on Direct3D 12 with the CPU code built by the compilers of OrcaSlicer's Windows build: Visual
+  # Studio's clang-cl, which builds the releases, and cl.
+  direct3d-vs:
+    name: wgpu on Direct3D 12, CPU code by ${{ matrix.compiler }} (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2025]
+        compiler: [clang-cl, cl]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          lfs: 'false'
+          sparse-checkout: |
+            tools/compute-spike
+            src/libslic3r
+            deps_src
+            deps/Eigen
+            tests/data
+
+      # Installed on the runner for this job only; none of it becomes a dependency of OrcaSlicer. vcpkg builds
+      # what has to be linked. The headers of Boost and OpenSSL are the same for every compiler and come from
+      # MSYS2, which has them as packages; they are copied out, away from the headers of its own compiler.
+      - name: Install the libraries
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --triplet x64-windows tbb cereal vulkan-headers vulkan-loader
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:MSYSTEM = 'UCRT64'
+          C:\msys64\usr\bin\bash.exe -lc 'pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-boost mingw-w64-ucrt-x86_64-openssl'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\headers" | Out-Null
+          Copy-Item -Recurse C:\msys64\ucrt64\include\boost, C:\msys64\ucrt64\include\openssl "$env:RUNNER_TEMP\headers"
+
+      - name: Fetch Eigen, wgpu-native and the DirectX Shader Compiler
+        env:
+          WGPU_NATIVE_URL: https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-windows-x86_64-msvc-release.zip
+          WGPU_NATIVE_SHA256: 7e67d7445c42aeb85e30f88930fd8d7d83ee769e3390aeb1ada75ebf3cf78132
+          DXC_URL: https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2607/dxc_2026_07_29.zip
+          DXC_SHA256: a1dfb116ba3eeae6a1582291b53a8e7bf65ad760676bd3194685c8f7367cd241
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Fetch($url, $sha, $name) {
+            curl.exe -sSL -o "$env:RUNNER_TEMP\$name.zip" $url
+            $got = (Get-FileHash "$env:RUNNER_TEMP\$name.zip" -Algorithm SHA256).Hash.ToLower()
+            if ($got -ne $sha) { throw "$name.zip has SHA-256 $got, expected $sha" }
+            Expand-Archive "$env:RUNNER_TEMP\$name.zip" "$env:RUNNER_TEMP\$name"
+          }
+          $cmake = Get-Content deps\Eigen\Eigen.cmake -Raw
+          Fetch ([regex]::Match($cmake, 'https://[^ ]+\.zip').Value) ([regex]::Match($cmake, 'SHA256=([0-9a-f]+)').Groups[1].Value) eigen
+          Fetch $env:WGPU_NATIVE_URL $env:WGPU_NATIVE_SHA256 wgpu
+          Fetch $env:DXC_URL $env:DXC_SHA256 dxc
+          "EIGEN_DIR=$((Get-Item "$env:RUNNER_TEMP\eigen\eigen-*").FullName)" >> $env:GITHUB_ENV
+
+      - name: Build
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { Set-Item "env:$($Matches[1])" $Matches[2] }
+          }
+          $out   = "$env:RUNNER_TEMP\spike"
+          $vcpkg = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
+          $wgpu  = "$env:RUNNER_TEMP\wgpu"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          # libslic3r.h includes the header CMake generates from libslic3r_version.h.in.
+          @(
+            '#pragma once', '#define SLIC3R_APP_NAME "OrcaSlicer"', '#define SLIC3R_APP_KEY "OrcaSlicer"',
+            '#define SLIC3R_VERSION "0"', '#define SoftFever_VERSION "0"', '#define SLIC3R_BUILD_ID "compute-spike"',
+            '#define BBL_INTERNAL_TESTING 0', '#define ORCA_CHECK_GCODE_PLACEHOLDERS 0'
+          ) | Set-Content "$out\libslic3r_version.h"
+          $compiler = if ('${{ matrix.compiler }}' -eq 'clang-cl') { "$vs\VC\Tools\Llvm\x64\bin\clang-cl.exe" } else { 'cl.exe' }
+          if ('${{ matrix.compiler }}' -eq 'clang-cl') { & $compiler --version } else { cmd /c "cl 2>&1" | Select-Object -First 1 }
+          # The optimization and the floating-point model of the Release build: /O2 and the default /fp:precise.
+          $arguments = @(
+            '/nologo', '/std:c++17', '/O2', '/MD', '/EHsc', '/bigobj', '/utf-8', '/Zc:lambda', '/wd4244', '/wd4267', '/wd4018',
+            '/DWIN32', '/DNOMINMAX', '/D_USE_MATH_DEFINES', '/D_CRT_SECURE_NO_WARNINGS', '/DBOOST_ALL_NO_LIB', '/DSPIKE_WGPU',
+            "/I$out", '/Isrc', '/Isrc\libslic3r', '/Ideps_src', '/Ideps_src\libigl', "/I$env:EIGEN_DIR", "/I$vcpkg\include",
+            "/I$env:RUNNER_TEMP\headers", "/I$wgpu\include",
+            'tools\compute-spike\vulkan-occluded-rays\spike.cpp', 'src\libslic3r\Compute\OccludedRays.cpp',
+            'src\libslic3r\TriangleSetSampling.cpp', 'tools\compute-spike\wgpu-occluded-rays\wgpu_runner.cpp',
+            "/Fo$out\", "/Fe$out\spike.exe", '/link', "/LIBPATH:$vcpkg\lib", 'tbb12.lib', 'vulkan-1.lib', "$wgpu\lib\wgpu_native.dll.lib"
+          )
+          & $compiler @arguments
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item "$vcpkg\bin\tbb12.dll", "$vcpkg\bin\vulkan-1.dll", "$wgpu\lib\wgpu_native.dll", `
+            "$env:RUNNER_TEMP\dxc\bin\x64\dxcompiler.dll", "$env:RUNNER_TEMP\dxc\bin\x64\dxil.dll", `
+            tools\compute-spike\wgpu-occluded-rays\occluded_f32.wgsl $out
+
+      - name: Compare the wgpu shader on Direct3D 12 with the CPU code (FXC)
+        timeout-minutes: 20
+        run: |
+          $out = "$env:RUNNER_TEMP\spike"
+          & "$out\spike.exe" --vulkan off --wgpu-backend dx12 --shaders $out --json "$out\results.json" `
+            --mesh blob:16000 --mesh boxes --mesh obj:tests/data/frog_legs.obj --mesh obj:tests/data/extruder_idler.obj `
+            --mesh blob:200000 | Tee-Object "$out\results.txt"
+          exit $LASTEXITCODE
+
+      - name: The same with the DXC shader compiler
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: |
+          $out = "$env:RUNNER_TEMP\spike"
+          & "$out\spike.exe" --vulkan off --wgpu-backend dx12-dxc --shaders $out --json "$out\results_dxc.json" `
+            --mesh blob:16000 --mesh boxes --mesh obj:tests/data/frog_legs.obj --mesh obj:tests/data/extruder_idler.obj `
+            --mesh blob:200000 | Tee-Object "$out\results_dxc.txt"
+          exit $LASTEXITCODE
+
+      - name: Publish the results
+        if: ${{ !cancelled() }}
+        run: |
+          $out = "$env:RUNNER_TEMP\spike"
+          $ticks = '```'
+          @('## The wgpu shader on Direct3D 12 against the CPU code built by ${{ matrix.compiler }} (FXC)', $ticks) >> $env:GITHUB_STEP_SUMMARY
+          if (Test-Path "$out\results.txt") { Get-Content "$out\results.txt" >> $env:GITHUB_STEP_SUMMARY }
+          @($ticks, '## With the DXC shader compiler', $ticks) >> $env:GITHUB_STEP_SUMMARY
+          if (Test-Path "$out\results_dxc.txt") { Get-Content "$out\results_dxc.txt" >> $env:GITHUB_STEP_SUMMARY }
+          $ticks >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: compute-spike-direct3d-${{ matrix.compiler }}-${{ matrix.runner }}-${{ github.sha }}
+          path: ${{ runner.temp }}/spike/results*
+          retention-days: 30
+          if-no-files-found: error
