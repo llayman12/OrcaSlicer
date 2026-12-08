@@ -88,7 +88,8 @@ Not measured, and what the choice rests on:
   and Apple's and Microsoft's compilers then build it. Those compilers may reorder arithmetic in ways Mesa
   does not. The error bounds are meant to make that harmless, and only a run on those systems shows it.
   Both have been run since, on hosted runners: see `SPIKE_METAL.md` and `SPIKE_DIRECT3D.md`.
-- **Speed.** On a real GPU, with the upload of the rays and the copy of the states.
+- **Speed.** On a real GPU, with the upload of the rays and the copy of the states. Measured since on one old
+  Intel GPU, where wgpu and Vulkan took the same time: see `SPIKE_INTEL_GPU.md`.
 - **The dependency.** wgpu-native is a Rust library under the MIT and Apache 2.0 licences, with prebuilt
   releases for Linux, macOS and Windows on x86-64 and arm64. Its Linux shared library is 9 MB, and linking it
   statically added 16 MB to the spike program. Its C header follows the WebGPU header, which still changes

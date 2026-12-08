@@ -164,11 +164,12 @@ On the same rays and against the same CPU answers as the Mesa run of that job:
 
 ## Still open
 
-- **Speed on a real GPU**, including the upload of 750,000 rays per object and reading the states back.
+- **Speed on a real GPU**, including the upload of 750,000 rays per object and reading the states back. Done
+  since on one old Intel GPU: see `SPIKE_INTEL_GPU.md`. A current GPU is still missing.
 - **Drivers other than Mesa's llvmpipe**, on Windows and macOS above all. The single-precision shader is built
   not to depend on them, and that is what a run on each would confirm. Done since for SwiftShader, above, and
-  for Metal and Direct3D 12, on hosted runners: see `SPIKE_METAL.md` and `SPIKE_DIRECT3D.md`. An Intel, AMD
-  or NVIDIA GPU with its vendor's driver is still missing.
+  for Metal and Direct3D 12, on hosted runners: see `SPIKE_METAL.md` and `SPIKE_DIRECT3D.md`. An Intel GPU
+  with Mesa's driver has run too: see `SPIKE_INTEL_GPU.md`. An AMD or NVIDIA GPU is still missing.
 - **CPU code built for arm64.** Done since: see `SPIKE_ARM64.md`. The double-precision shader does not equal
   the CPU code there, and the single-precision one with bounds still does.
 - **The same shader through wgpu.** Done since: see `SPIKE_WGPU.md`. The shader described here used

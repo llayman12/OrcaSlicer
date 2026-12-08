@@ -135,7 +135,8 @@ The spread of the CPU figures shows how noisy a shared runner is. Read with that
   the upload alone takes longer than that on both runners.
 - The upload is the rays, 24 MB per object: `boxes` has a tree and triangles of a few kilobytes and its upload
   costs what the others' do. It took 0.26 seconds on the Intel runner and 0.02 to 0.04 on the Apple Silicon
-  one, so the cost belongs to the machine, and a figure from a GPU outside a virtual machine is still missing.
+  one, so the cost belongs to the machine. Outside a virtual machine it has been measured once since, on an
+  integrated Intel GPU: 0.02 seconds, see `SPIKE_INTEL_GPU.md`.
   A backend that derived the rays on the device would upload 30,000 samples in their place, at the price of a
   second place where rounding has to be bounded.
 
