@@ -206,6 +206,16 @@ jobs:
             --mesh blob:16000 --mesh boxes --mesh obj:tests/data/frog_legs.obj --mesh obj:tests/data/extruder_idler.obj \
             --mesh blob:200000 2>&1 | tee "$RUNNER_TEMP/spike/results_moltenvk.txt"
 
+      # Where the program died, if it did: macOS writes a report a few seconds after a crash.
+      - name: Collect a crash report
+        if: ${{ !cancelled() }}
+        run: |
+          sleep 15
+          for report in "$HOME"/Library/Logs/DiagnosticReports/spike*; do
+            [ -e "$report" ] && cp "$report" "$RUNNER_TEMP/spike/results_crash_$(basename "$report").txt"
+          done
+          ls "$RUNNER_TEMP/spike"
+
       - name: Publish the results
         if: ${{ !cancelled() }}
         run: |
