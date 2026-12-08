@@ -40,10 +40,18 @@ Callers reach an op through `Dispatcher`, and the slicing pipeline through `Disp
 call it picks the backend or the CPU code:
 
 - With no backend set, or under `Preference::CpuOnly`, the CPU code runs.
-- Under `Preference::Auto` the backend is asked whether the query suits it. The backend knows what a query
-  costs it, a small batch being quicker on the CPU than the transfer to a device, so the size heuristics
-  live there and not in the dispatcher.
-- Under `Preference::GpuPreferred` the backend runs every query.
+- Otherwise the backend is asked how the query fits it, and answers `Fit::Unsupported`, `Fit::Supported` or
+  `Fit::Faster`. The backend knows what it cannot compute and what a query costs it, a small batch being
+  quicker on the CPU than the transfer to a device, so those rules live there and not in the dispatcher.
+- Under `Preference::Auto` the backend runs the queries it calls faster.
+- Under `Preference::GpuPreferred` it runs every query it supports.
+
+A query the backend does not support runs on the CPU, and that is no failure of the backend.
+
+A backend is set as an object, or as a factory the dispatcher calls once, at the first op that may go to a
+backend. Making a backend can mean starting a GPU device, which a session that never slices, or slices
+under `Preference::CpuOnly`, then never pays for. A factory that returns nothing or throws leaves every op
+to the CPU.
 
 A backend fails by returning false, by throwing a `std::exception`, or by returning a result of the wrong
 size. The dispatcher then logs a warning and runs the same query on the CPU, so the caller gets its result

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -14,10 +15,10 @@ namespace Slic3r::Compute {
 // Where the user wants the compute ops to run. It is a preference of the application and never a print setting,
 // so it changes no config and no project file.
 enum class Preference {
-    // On the backend, for the queries the backend says suit it.
+    // On the backend, for the queries the backend expects to answer faster than the CPU.
     Auto,
     CpuOnly,
-    // On the backend, for every query.
+    // On the backend, for every query the backend supports.
     GpuPreferred,
 };
 
@@ -37,19 +38,23 @@ public:
 
     // Null for none. Forgets the failures of the backend before.
     void set_backend(std::shared_ptr<Backend> backend);
+    // A backend that is only made when an op first asks for one, as making it can mean starting a GPU device.
+    // The factory is called once, and may return null. Takes the place of a backend set before.
+    void set_backend_factory(std::function<std::shared_ptr<Backend>()> factory);
     // The backend the next op is offered to, or null: there is none, the preference is CpuOnly, or it has
     // failed too often.
-    std::shared_ptr<Backend> usable_backend() const;
+    std::shared_ptr<Backend> usable_backend();
 
     std::vector<int> count_occluded_rays(const OccludedRaysQuery &query);
 
 private:
     void backend_failed(const Backend &backend, const char *op, const std::string &reason);
 
-    std::atomic<Preference>  m_preference{Preference::Auto};
-    mutable std::mutex       m_backend_mutex;
-    std::shared_ptr<Backend> m_backend;
-    std::atomic<int>         m_backend_failures{0};
+    std::atomic<Preference>                   m_preference{Preference::Auto};
+    std::mutex                                m_backend_mutex;
+    std::shared_ptr<Backend>                  m_backend;
+    std::function<std::shared_ptr<Backend>()> m_backend_factory;
+    std::atomic<int>                          m_backend_failures{0};
 };
 
 } // namespace Slic3r::Compute

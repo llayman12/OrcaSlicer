@@ -74,12 +74,12 @@ public:
     enum class Mode { Answers, ReturnsFalse, Throws, AnswersTooManySamples };
     static constexpr int its_count = 7;
 
-    Mode mode          = Mode::Answers;
-    bool suits_queries = true;
-    int  calls         = 0;
+    Mode         mode  = Mode::Answers;
+    Compute::Fit its_fit = Compute::Fit::Faster;
+    int          calls = 0;
 
-    std::string name() const override { return "fake backend"; }
-    bool        suits(const Compute::OccludedRaysQuery &) const override { return suits_queries; }
+    std::string  name() const override { return "fake backend"; }
+    Compute::Fit fit(const Compute::OccludedRaysQuery &) const override { return its_fit; }
     bool        count_occluded_rays(const Compute::OccludedRaysQuery &query, std::vector<int> &counts) override
     {
         ++calls;
@@ -214,11 +214,11 @@ TEST_CASE("The dispatcher never runs the backend under CpuOnly", "[Compute]")
     CHECK(backend->calls == 0);
 }
 
-TEST_CASE("The dispatcher leaves a query that does not suit the backend to the CPU under Auto, not under GpuPreferred", "[Compute]")
+TEST_CASE("The dispatcher leaves a query the backend is not faster at to the CPU under Auto, not under GpuPreferred", "[Compute]")
 {
     const SampleUnderBox scene;
     const auto           backend = std::make_shared<FakeBackend>();
-    backend->suits_queries = false;
+    backend->its_fit = Compute::Fit::Supported;
     Compute::Dispatcher dispatcher;
     dispatcher.set_backend(backend);
 
@@ -229,4 +229,75 @@ TEST_CASE("The dispatcher leaves a query that does not suit the backend to the C
     dispatcher.set_preference(Compute::Preference::GpuPreferred);
     CHECK(scene.count(dispatcher) == std::vector<int>{ FakeBackend::its_count });
     CHECK(backend->calls == 1);
+}
+
+TEST_CASE("The dispatcher leaves a query the backend does not support to the CPU, and counts no failure", "[Compute]")
+{
+    const Compute::Preference preference = GENERATE(Compute::Preference::Auto, Compute::Preference::GpuPreferred);
+    INFO("preference " << int(preference));
+
+    const SampleUnderBox scene;
+    const auto           backend = std::make_shared<FakeBackend>();
+    backend->its_fit = Compute::Fit::Unsupported;
+    Compute::Dispatcher dispatcher;
+    dispatcher.set_backend(backend);
+    dispatcher.set_preference(preference);
+
+    for (int op = 0; op < Compute::Dispatcher::max_backend_failures + 2; ++op)
+        CHECK(scene.count(dispatcher) == std::vector<int>{ 1 });
+    CHECK(backend->calls == 0);
+    CHECK(dispatcher.usable_backend() == backend);
+}
+
+TEST_CASE("The dispatcher makes a backend from its factory at the first op, and once", "[Compute]")
+{
+    const SampleUnderBox scene;
+    const auto           backend = std::make_shared<FakeBackend>();
+    int                  made    = 0;
+    Compute::Dispatcher  dispatcher;
+    dispatcher.set_backend_factory([&backend, &made]() {
+        ++made;
+        return backend;
+    });
+    CHECK(made == 0);
+
+    CHECK(scene.count(dispatcher) == std::vector<int>{ FakeBackend::its_count });
+    CHECK(scene.count(dispatcher) == std::vector<int>{ FakeBackend::its_count });
+    CHECK(made == 1);
+    CHECK(backend->calls == 2);
+}
+
+TEST_CASE("The dispatcher runs the CPU when its factory makes no backend, and does not ask again", "[Compute]")
+{
+    const bool throws = GENERATE(false, true);
+    INFO("the factory " << (throws ? "throws" : "returns null"));
+
+    const SampleUnderBox scene;
+    int                  made = 0;
+    Compute::Dispatcher  dispatcher;
+    dispatcher.set_backend_factory([&made, throws]() -> std::shared_ptr<Compute::Backend> {
+        ++made;
+        if (throws)
+            throw std::runtime_error("no device");
+        return nullptr;
+    });
+
+    CHECK(scene.count(dispatcher) == std::vector<int>{ 1 });
+    CHECK(scene.count(dispatcher) == std::vector<int>{ 1 });
+    CHECK(made == 1);
+}
+
+TEST_CASE("The dispatcher does not make a backend under CpuOnly", "[Compute]")
+{
+    const SampleUnderBox scene;
+    int                  made = 0;
+    Compute::Dispatcher  dispatcher;
+    dispatcher.set_backend_factory([&made]() -> std::shared_ptr<Compute::Backend> {
+        ++made;
+        return nullptr;
+    });
+    dispatcher.set_preference(Compute::Preference::CpuOnly);
+
+    CHECK(scene.count(dispatcher) == std::vector<int>{ 1 });
+    CHECK(made == 0);
 }

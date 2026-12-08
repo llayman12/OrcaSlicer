@@ -1,6 +1,7 @@
 #include "Dispatcher.hpp"
 
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -24,14 +25,33 @@ void Dispatcher::set_backend(std::shared_ptr<Backend> backend)
 {
     std::lock_guard<std::mutex> lock(m_backend_mutex);
     m_backend          = std::move(backend);
+    m_backend_factory  = nullptr;
     m_backend_failures = 0;
 }
 
-std::shared_ptr<Backend> Dispatcher::usable_backend() const
+void Dispatcher::set_backend_factory(std::function<std::shared_ptr<Backend>()> factory)
+{
+    std::lock_guard<std::mutex> lock(m_backend_mutex);
+    m_backend          = nullptr;
+    m_backend_factory  = std::move(factory);
+    m_backend_failures = 0;
+}
+
+std::shared_ptr<Backend> Dispatcher::usable_backend()
 {
     if (m_preference == Preference::CpuOnly || m_backend_failures >= max_backend_failures)
         return nullptr;
     std::lock_guard<std::mutex> lock(m_backend_mutex);
+    if (m_backend_factory) {
+        // Under the lock: the ops that arrive while the backend is being made wait for it.
+        const std::function<std::shared_ptr<Backend>()> factory = std::move(m_backend_factory);
+        m_backend_factory = nullptr;
+        try {
+            m_backend = factory();
+        } catch (const std::exception &e) {
+            BOOST_LOG_TRIVIAL(warning) << "Compute: no backend (" << e.what() << "); the CPU runs every op";
+        }
+    }
     return m_backend;
 }
 
@@ -46,7 +66,8 @@ std::vector<int> Dispatcher::count_occluded_rays(const OccludedRaysQuery &query)
 {
     if (const std::shared_ptr<Backend> backend = this->usable_backend()) {
         try {
-            if (m_preference == Preference::GpuPreferred || backend->suits(query)) {
+            const Fit fit = backend->fit(query);
+            if (fit == Fit::Faster || (fit == Fit::Supported && m_preference == Preference::GpuPreferred)) {
                 std::vector<int> counts;
                 if (backend->count_occluded_rays(query, counts) && counts.size() == query.samples.positions.size())
                     return counts;
