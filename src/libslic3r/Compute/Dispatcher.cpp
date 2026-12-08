@@ -1,5 +1,7 @@
 #include "Dispatcher.hpp"
 
+#include <chrono>
+#include <cstddef>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -14,6 +16,19 @@
 #include "libslic3r/Compute/OccludedRays.hpp"
 
 namespace Slic3r::Compute {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+// One line per op, to tell from a log where the ops ran and what they took.
+void log_op(const char *op, const std::string &where, size_t items, const char *unit, Clock::time_point start)
+{
+    BOOST_LOG_TRIVIAL(info) << "Compute: " << op << " on " << where << ": " << items << " " << unit << " in "
+                            << std::chrono::duration<double>(Clock::now() - start).count() << " s";
+}
+
+} // namespace
 
 Dispatcher &Dispatcher::global()
 {
@@ -64,20 +79,27 @@ void Dispatcher::backend_failed(const Backend &backend, const char *op, const st
 
 std::vector<int> Dispatcher::count_occluded_rays(const OccludedRaysQuery &query)
 {
+    const size_t rays = query.samples.positions.size() * query.directions.size();
     if (const std::shared_ptr<Backend> backend = this->usable_backend()) {
         try {
             const Fit fit = backend->fit(query);
             if (fit == Fit::Faster || (fit == Fit::Supported && m_preference == Preference::GpuPreferred)) {
-                std::vector<int> counts;
-                if (backend->count_occluded_rays(query, counts) && counts.size() == query.samples.positions.size())
+                const Clock::time_point start = Clock::now();
+                std::vector<int>        counts;
+                if (backend->count_occluded_rays(query, counts) && counts.size() == query.samples.positions.size()) {
+                    log_op("count_occluded_rays", backend->name(), rays, "rays", start);
                     return counts;
+                }
                 this->backend_failed(*backend, "count_occluded_rays", "no usable result");
             }
         } catch (const std::exception &e) {
             this->backend_failed(*backend, "count_occluded_rays", e.what());
         }
     }
-    return Compute::count_occluded_rays(query);
+    const Clock::time_point start  = Clock::now();
+    std::vector<int>        counts = Compute::count_occluded_rays(query);
+    log_op("count_occluded_rays", "the CPU", rays, "rays", start);
+    return counts;
 }
 
 } // namespace Slic3r::Compute

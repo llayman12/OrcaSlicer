@@ -63,6 +63,9 @@ out of memory tends to stay so, and each failure costs the time of the failed at
 The seam placer handles the objects of a print in parallel, so the dispatcher and a backend are called from
 several threads at once.
 
+For every op the dispatcher writes one line to the log at level info: where the op ran, the number of its
+items and the time it took.
+
 ## The wgpu backend
 
 `WgpuBackend` runs an op as a compute shader through [wgpu-native](https://github.com/gfx-rs/wgpu-native),
@@ -132,6 +135,6 @@ hangs inside a call that has to block, as when a buffer is created, hangs the op
 | `ORCA_COMPUTE_SOFTWARE_DEVICE` | `1` to take a software device as well. |
 
 It hands the dispatcher a factory, so the device starts with the first op. The log names the device, and at
-level info every op the backend answered, with its rays, the rays left to the CPU and its times. The
-backend is never released: the dispatcher lives to the end of the process, where a graphics driver may
+level debug it has the rays each op left to the CPU and the parts of its time. The backend is never
+released: the dispatcher lives to the end of the process, where a graphics driver may
 have taken its own state down already.

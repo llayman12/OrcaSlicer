@@ -234,6 +234,20 @@ jobs:
         if: ${{ !cancelled() }}
         run: cat "$RUNNER_TEMP/compute-bench/summary.md" >> "$GITHUB_STEP_SUMMARY"
 
+      # What the compute ops took in the first slice of each case, from the line the dispatcher logs for each op.
+      - name: Publish the time of the compute ops
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo '## Compute ops, first slice of each case'
+            echo '```'
+            for log in "$RUNNER_TEMP"/compute-bench/logs/*.run0.log; do
+              awk -v name="$(basename "$log" .run0.log)" '/Compute: count_occluded_rays on .* rays in / { n++; s += $(NF-1) }
+                END { printf "%-26s %3d ops, %8.3f s\n", name, n, s }' "$log"
+            done
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
       # The gate of the branch: no change here may alter what the CPU path prints.
       - name: Compare the G-code with the baseline
         if: ${{ !cancelled() && steps.fingerprint.outcome == 'success' }}
@@ -267,13 +281,17 @@ jobs:
           status=0
           python3 scripts/gcode_fingerprint.py compare tools/compute-bench/baseline.tsv "$out/fingerprints.tsv" > "$report" 2>&1 || status=$?
           # The comparison means nothing unless the backend answered: its ops are in the log of each slice.
-          answered=$(cat "$out"/logs/*.log | grep -c 'Compute: count_occluded_rays on the backend' || true)
+          answered=$(cat "$out"/logs/*.log | grep -c 'Compute: count_occluded_rays on wgpu' || true)
           failed=$(cat "$out"/logs/*.log | grep -c -E 'Compute: .* failed at |Compute: no backend' || true)
           {
             echo '## G-code of the backend against the baseline'
             echo '```'
             cat "$report"
             echo "ops the backend answered: $answered, ops it failed at: $failed"
+            for log in "$out"/logs/*.run0.log; do
+              awk -v name="$(basename "$log" .run0.log)" '/Compute: count_occluded_rays on .* rays in / { n++; s += $(NF-1) }
+                END { printf "%-26s %3d ops, %8.3f s\n", name, n, s }' "$log"
+            done
             grep -h -m 1 'Compute: the backend is' "$out"/logs/*.log | sort -u | sed 's/^.*Compute: //'
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"

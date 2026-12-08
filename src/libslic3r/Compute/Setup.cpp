@@ -39,10 +39,9 @@ void setup_gpu_compute_from_environment()
     options.device_name           = environment("ORCA_COMPUTE_DEVICE");
     options.log   = [](const std::string &line) { BOOST_LOG_TRIVIAL(warning) << "Compute: " << line; };
     options.stats = [](const WgpuOpStats &stats) {
-        BOOST_LOG_TRIVIAL(info) << "Compute: " << stats.op << " on the backend: " << stats.rays << " rays, "
-                                << stats.uncertain_rays << " of them left to the CPU, laid out in " << stats.pack_seconds
-                                << " s, on the device for " << stats.device_seconds << " s, counted in "
-                                << stats.resolve_seconds << " s";
+        BOOST_LOG_TRIVIAL(debug) << "Compute: " << stats.op << " in the backend: " << stats.uncertain_rays << " of " << stats.rays
+                                 << " rays left to the CPU, laid out in " << stats.pack_seconds << " s, on the device for "
+                                 << stats.device_seconds << " s, counted in " << stats.resolve_seconds << " s";
     };
 
     Dispatcher &dispatcher = Dispatcher::global();
