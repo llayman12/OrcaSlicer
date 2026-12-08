@@ -19,6 +19,10 @@ on:
       force-build:
         required: false
         type: boolean
+      extra-build-args:
+        description: More cmake configure arguments for the OrcaSlicer build (Linux only)
+        required: false
+        type: string
   
 # Read by scripts/ci_deps_cache.sh and scripts/ci_macos_admission.py.
 env:
@@ -198,4 +202,5 @@ jobs:
       compiler: ${{ inputs.compiler }}
       build-deps-only: ${{ inputs.build-deps-only }}
       force-build: ${{ inputs.force-build }}
+      extra-build-args: ${{ inputs.extra-build-args }}
     secrets: inherit

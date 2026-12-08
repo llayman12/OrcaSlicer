@@ -21,6 +21,10 @@ on:
           required: false
           type: boolean
           default: false
+        extra-build-args:
+          description: More cmake configure arguments for the OrcaSlicer build (Linux only)
+          required: false
+          type: string
 
 jobs:
   build_orca:
@@ -796,7 +800,7 @@ jobs:
           # access here too. The Flatpak gets them from its SDK's default
           # flags and was the only leg catching those on pull requests, which
           # build it only on request.
-          ORCA_EXTRA_BUILD_ARGS: -DSLIC3R_GLIBCXX_ASSERTIONS=ON
+          ORCA_EXTRA_BUILD_ARGS: -DSLIC3R_GLIBCXX_ASSERTIONS=ON ${{ inputs.extra-build-args }}
         run: |
           # Build + tar the unit tests (-t) on both Linux legs so each arch
           # (x86_64 + aarch64) gets tested by its own unit_tests_linux_* job.

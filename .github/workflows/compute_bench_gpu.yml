@@ -1,0 +1,44 @@
+name: Compute bench (GPU build)
+
+# Development workflow of the compute-backend fork branch; not meant for upstream.
+#
+# compute_bench.yml for a build with ORCA_ENABLE_GPU_COMPUTE=ON: the same corpus and the same baseline, sliced on
+# the CPU and with the compute ops on the wgpu backend. A workflow of its own, as two builds in one run would
+# upload artifacts of the same names.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feature/compute-backend
+      - 'spike/**'
+    # Keep in step with compute_bench.yml.
+    paths:
+      - 'deps/**'
+      - 'deps_src/**'
+      - 'cmake/**'
+      - 'src/**'
+      - 'tests/**'
+      - '**/CMakeLists.txt'
+      - 'version.inc'
+      - 'resources/**'
+      - 'localization/**'
+      - 'build_linux.sh'
+      - 'scripts/**'
+      - 'tools/compute-bench/**'
+      - '.github/workflows/compute_bench.yml'
+      - '.github/workflows/compute_bench_gpu.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: GPU build
+    # actions: write is what the jobs of compute_bench.yml ask for.
+    permissions:
+      actions: write
+      contents: read
+    uses: ./.github/workflows/compute_bench.yml
+    with:
+      gpu: true
+    secrets: inherit

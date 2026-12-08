@@ -26,6 +26,10 @@ on:
       force-build:
         required: false
         type: boolean
+      extra-build-args:
+        description: More cmake configure arguments for the OrcaSlicer build (Linux only)
+        required: false
+        type: string
 
 jobs:
   build_deps:
@@ -189,4 +193,5 @@ jobs:
       os: ${{ inputs.os }}
       arch: ${{ inputs.arch }}
       compiler: ${{ inputs.compiler }}
+      extra-build-args: ${{ inputs.extra-build-args }}
     secrets: inherit

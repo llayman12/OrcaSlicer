@@ -10,8 +10,18 @@ name: Compute bench
 #
 # The AppImage is cached under a key made from the trees it is built from, so a push that
 # only changes the corpus, the harness or the notes skips the build.
+#
+# compute_bench_gpu.yml calls this workflow with `gpu`: the build then has ORCA_ENABLE_GPU_COMPUTE=ON, the unit
+# tests of the wgpu backend run on Mesa's software Vulkan driver, and the corpus is sliced twice, on the CPU
+# and with every op on the backend. Both have to give the G-code of the baseline.
 on:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      gpu:
+        description: Build with the GPU backend of the compute ops, and slice with it as well
+        required: false
+        type: boolean
   push:
     branches:
       - feature/compute-backend
@@ -32,7 +42,7 @@ on:
       - '.github/workflows/compute_bench.yml'
 
 concurrency:
-  group: compute-bench-${{ github.ref }}
+  group: compute-bench-${{ inputs.gpu && 'gpu-' || '' }}${{ github.ref }}
   # A finished build saves the caches the next run restores, so pushes queue.
   cancel-in-progress: false
 
@@ -63,7 +73,7 @@ jobs:
           # Everything build_linux.sh compiles or packs, the unit tests included. Keep in step with the paths above.
           trees=$(git rev-parse HEAD:deps HEAD:deps_src HEAD:cmake HEAD:src HEAD:tests HEAD:CMakeLists.txt HEAD:version.inc \
             HEAD:resources HEAD:localization HEAD:build_linux.sh HEAD:scripts | sha256sum | cut -c1-32)
-          echo "key=compute-bench-appimage-linux-x86_64-$trees" >> "$GITHUB_OUTPUT"
+          echo "key=compute-bench-${{ inputs.gpu && 'gpu-' || '' }}appimage-linux-x86_64-$trees" >> "$GITHUB_OUTPUT"
       - name: Look up the AppImage
         id: lookup
         uses: actions/cache/restore@v6
@@ -83,12 +93,49 @@ jobs:
     uses: ./.github/workflows/build_check_cache.yml
     with:
       os: ubuntu-24.04
+      extra-build-args: ${{ inputs.gpu && '-DORCA_ENABLE_GPU_COMPUTE=ON' || '' }}
     secrets: inherit
+
+  # The tests of the wgpu backend skip on a machine without a device, as the unit test job below is. Here they
+  # have Mesa's software Vulkan driver and have to run. Before that job, which deletes the tests when they pass.
+  backend_tests:
+    name: Backend tests on a software device
+    needs: build
+    if: ${{ !cancelled() && inputs.gpu && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          lfs: 'false'
+          # What the install of the dependencies reads, and the tests.
+          sparse-checkout: |
+            .github
+            scripts
+            tests
+      - name: Apt-Install Dependencies
+        uses: ./.github/actions/apt-install-deps
+      - name: Install the software Vulkan driver
+        run: sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - name: Restore Test Artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ github.sha }}-tests-linux-x86_64
+      - name: Run the compute tests
+        env:
+          ORCA_COMPUTE_TEST_REQUIRE_DEVICE: 1
+        run: |
+          set -euo pipefail
+          tar -xf build_tests.tar
+          tests=$(find build/tests -type f -name libslic3r_tests -perm -u+x | head -n 1)
+          [ -n "$tests" ] || { echo "no libslic3r_tests in the test artifact" >&2; exit 1; }
+          "$tests" "[Compute]" --warn NoAssertions --order rand
 
   # The build packs the tests it compiled; a run that skips the build has nothing new to test.
   unit_tests:
     name: Linux x86_64
-    needs: build
+    needs: [build, backend_tests]
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     # actions: write lets the job delete the test artifact once the tests pass.
     permissions:
@@ -157,6 +204,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libopengl0 libgl1 libegl1 libgl1-mesa-dri libwebkit2gtk-4.1-0
 
+      - name: Install the software Vulkan driver
+        if: ${{ inputs.gpu }}
+        run: sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+
       # For the CPU time per function. The corpus still runs when perf cannot be had for the runner's kernel.
       - name: Install perf
         continue-on-error: true
@@ -194,11 +245,47 @@ jobs:
           { echo '## G-code against the baseline'; echo '```'; cat "$report"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
+      # The same corpus with every op the backend supports on the backend: the G-code has to be the baseline's
+      # again. Once per case and without perf, as the software device says nothing about speed.
+      - name: Slice the corpus on the backend
+        id: backend
+        if: ${{ !cancelled() && inputs.gpu }}
+        env:
+          ORCA_COMPUTE_BACKEND: gpu
+          ORCA_COMPUTE_SOFTWARE_DEVICE: 1
+        run: |
+          python3 tools/compute-bench/run_corpus.py --bin "$ORCA_BIN" --out "$RUNNER_TEMP/compute-bench/backend" \
+            --work "$RUNNER_TEMP/compute-bench-work-backend" --repeat 1
+          python3 scripts/gcode_fingerprint.py fingerprint "$RUNNER_TEMP/compute-bench/backend/gcode" \
+            -o "$RUNNER_TEMP/compute-bench/backend/fingerprints.tsv"
+
+      - name: Compare the G-code of the backend with the baseline
+        if: ${{ !cancelled() && inputs.gpu && steps.backend.outcome == 'success' }}
+        run: |
+          out="$RUNNER_TEMP/compute-bench/backend"
+          report="$out/baseline_compare.txt"
+          status=0
+          python3 scripts/gcode_fingerprint.py compare tools/compute-bench/baseline.tsv "$out/fingerprints.tsv" > "$report" 2>&1 || status=$?
+          # The comparison means nothing unless the backend answered: its ops are in the log of each slice.
+          answered=$(cat "$out"/logs/*.log | grep -c 'Compute: count_occluded_rays on the backend' || true)
+          failed=$(cat "$out"/logs/*.log | grep -c -E 'Compute: .* failed at |Compute: no backend' || true)
+          {
+            echo '## G-code of the backend against the baseline'
+            echo '```'
+            cat "$report"
+            echo "ops the backend answered: $answered, ops it failed at: $failed"
+            grep -h -m 1 'Compute: the backend is' "$out"/logs/*.log | sort -u | sed 's/^.*Compute: //'
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$answered" -gt 0 ] || { echo "the backend answered no op" >&2; exit 1; }
+          [ "$failed" -eq 0 ] || { echo "the backend failed at $failed ops" >&2; exit 1; }
+          exit "$status"
+
       - name: Upload the results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
-          name: compute-bench-${{ github.sha }}
+          name: compute-bench-${{ inputs.gpu && 'gpu-' || '' }}${{ github.sha }}
           path: ${{ runner.temp }}/compute-bench/
           retention-days: 30
           if-no-files-found: error
