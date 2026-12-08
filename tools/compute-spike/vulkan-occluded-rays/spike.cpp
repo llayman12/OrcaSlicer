@@ -767,6 +767,39 @@ struct Report
     }
 };
 
+// FNV-1a.
+uint64_t hash_bytes(const void *data, size_t bytes, uint64_t hash)
+{
+    const unsigned char *byte = static_cast<const unsigned char *>(data);
+    for (size_t i = 0; i < bytes; ++i)
+        hash = (hash ^ byte[i]) * 1099511628211ull;
+    return hash;
+}
+
+// What the CPU code says of a set of rays, with a hash of the rays and one of its answers: equal hashes on two
+// machines mean the same rays and the same answers there, bit for bit.
+std::string cpu_row(const Scene &scene, const std::string &ray_set, const Rays &rays, const std::vector<int> &cpu_hits,
+                    double cpu_seconds)
+{
+    uint64_t rays_hash = 14695981039346656037ull, answers_hash = rays_hash;
+    size_t   occluded_rays = 0;
+    for (size_t ray = 0; ray < rays.size(); ++ray) {
+        rays_hash = hash_bytes(rays.origins[ray].data(), 3 * sizeof(float), rays_hash);
+        rays_hash = hash_bytes(rays.directions[ray].data(), 3 * sizeof(float), rays_hash);
+        const unsigned char answer = occluded(scene.mesh, cpu_hits[ray], rays.directions[ray]) ? 1 : 0;
+        answers_hash   = hash_bytes(&answer, 1, answers_hash);
+        occluded_rays += answer;
+    }
+    char hashes[96];
+    std::snprintf(hashes, sizeof(hashes), "\"rays_hash\": \"%016llx\", \"answers_hash\": \"%016llx\"",
+                  static_cast<unsigned long long>(rays_hash), static_cast<unsigned long long>(answers_hash));
+    std::ostringstream row;
+    row << "{\"mesh\": \"" << scene.name << "\", \"triangles\": " << scene.mesh.indices.size() << ", \"rays\": \"" << ray_set
+        << "\", \"shader\": \"cpu\", \"ray_count\": " << rays.size() << ", \"occluded\": " << occluded_rays << ", " << hashes
+        << ", \"cpu_seconds\": " << cpu_seconds << "}";
+    return row.str();
+}
+
 std::string describe_ray(const Rays &rays, size_t ray)
 {
     char text[256];
@@ -864,9 +897,17 @@ void compare_occlusion(Gpu *gpu, const std::vector<uint32_t> &shader, WgpuRunner
     }
 #ifdef SPIKE_WGPU
     std::vector<int32_t> wgsl_states;
-    if (wgpu != nullptr)
-        wgpu->set_scene(nodes.data(), nodes.size() * sizeof(GpuNode), triangles.data(), triangles.size() * sizeof(GpuVec4),
-                        packed.data(), packed.size() * sizeof(GpuVec4), uint32_t(rays.size()));
+    if (wgpu != nullptr) {
+        const double upload_seconds = wgpu->set_scene(nodes.data(), nodes.size() * sizeof(GpuNode), triangles.data(),
+                                                      triangles.size() * sizeof(GpuVec4), packed.data(),
+                                                      packed.size() * sizeof(GpuVec4), uint32_t(rays.size()));
+        std::printf("  %-22s through wgpu: tree, triangles and rays uploaded in %.3f s\n", ray_set.c_str(), upload_seconds);
+        std::ostringstream row;
+        row << "{\"mesh\": \"" << scene.name << "\", \"triangles\": " << scene.mesh.indices.size() << ", \"rays\": \"" << ray_set
+            << "\", \"shader\": \"wgsl_upload\", \"ray_count\": " << rays.size() << ", \"upload_seconds\": " << upload_seconds
+            << "}";
+        report.add(row.str());
+    }
 #endif
     for (const double margin : margins) {
         struct
@@ -908,7 +949,7 @@ void compare_occlusion(Gpu *gpu, const std::vector<uint32_t> &shader, WgpuRunner
             std::printf(", %zu states unlike the Vulkan shader's", unlike);
             wgsl_row << ", \"unlike_vulkan\": " << unlike;
         }
-        std::printf(" (shader %.2f s)\n", wgsl_seconds);
+        std::printf(" (shader %.3f s)\n", wgsl_seconds);
         wgsl_row << ", \"shader_seconds\": " << wgsl_seconds << "}";
         report.add(wgsl_row.str());
         report.all_same = report.all_same && (wgsl.wrong == 0 || margin < sound_margin);
@@ -958,13 +999,10 @@ void run_scene(Gpu *gpu, WgpuRunner *wgpu, const std::string &shader_dir, const 
             throw std::runtime_error("the rays of the spike are not the rays of Compute::count_occluded_rays()");
         occluded_rays += size_t(count);
     }
-    std::printf("  the op: %zu samples, %zu rays, %zu occluded, %.2f s on the CPU\n", samples.positions.size(), rays.size(),
+    std::printf("  the op: %zu samples, %zu rays, %zu occluded, %.3f s on the CPU\n", samples.positions.size(), rays.size(),
                 occluded_rays, op_seconds);
-    std::ostringstream row;
-    row << "{\"mesh\": \"" << scene.name << "\", \"triangles\": " << scene.mesh.indices.size()
-        << ", \"rays\": \"seam placer\", \"shader\": \"cpu_op\", \"ray_count\": " << rays.size() << ", \"occluded\": "
-        << occluded_rays << ", \"cpu_seconds\": " << op_seconds << "}";
-    report.add(row.str());
+    // The seconds of the op, which derives the rays as well as casting them.
+    report.add(cpu_row(scene, "seam placer", rays, cpu_hits, op_seconds));
 
     if (! first_hit_f64.empty())
         compare_first_hits(*gpu, first_hit_f64, scene, "seam placer", rays, cpu_hits, cpu_seconds, report);
@@ -974,6 +1012,7 @@ void run_scene(Gpu *gpu, WgpuRunner *wgpu, const std::string &shader_dir, const 
     start = std::chrono::steady_clock::now();
     const std::vector<int> aimed_hits    = cpu_first_hits(scene.mesh, scene.tree, aimed);
     const double           aimed_seconds = seconds_since(start);
+    report.add(cpu_row(scene, "at vertices and edges", aimed, aimed_hits, aimed_seconds));
     if (! first_hit_f64.empty())
         compare_first_hits(*gpu, first_hit_f64, scene, "at vertices and edges", aimed, aimed_hits, aimed_seconds, report);
     compare_occlusion(gpu, occluded_f32, wgpu, scene, "at vertices and edges", aimed, aimed_hits, margins, report);
@@ -983,6 +1022,8 @@ void run_scene(Gpu *gpu, WgpuRunner *wgpu, const std::string &shader_dir, const 
 
 int main(int argc, char **argv)
 {
+    // Line by line also into a pipe, so that a log shows how far the program got.
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::string              shader_dir = ".", device, json_path;
     // "required", "optional" (go on without a Vulkan device) or "off".
     std::string              vulkan = "required";

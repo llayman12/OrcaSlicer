@@ -198,11 +198,12 @@ WgpuRunner::~WgpuRunner()
 
 const std::string &WgpuRunner::description() const { return m->description; }
 
-void WgpuRunner::set_scene(const void *nodes, size_t node_bytes, const void *vertices, size_t vertex_bytes, const void *rays,
-                           size_t ray_bytes, uint32_t ray_count)
+double WgpuRunner::set_scene(const void *nodes, size_t node_bytes, const void *vertices, size_t vertex_bytes, const void *rays,
+                             size_t ray_bytes, uint32_t ray_count)
 {
     m->release_scene();
     m->ray_count = ray_count;
+    const auto   start       = std::chrono::steady_clock::now();
     const size_t state_bytes = size_t(ray_count) * sizeof(int32_t);
     m->bound[0] = m->make_buffer(WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, nodes, node_bytes);
     m->bound[1] = m->make_buffer(WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, vertices, vertex_bytes);
@@ -222,7 +223,11 @@ void WgpuRunner::set_scene(const void *nodes, size_t node_bytes, const void *ver
     group_info.entryCount = 5;
     group_info.entries    = entries;
     m->bind_group = wgpuDeviceCreateBindGroup(m->device, &group_info);
+    // wgpu keeps the writes back until the next submission; an empty one sends them.
+    wgpuQueueSubmit(m->queue, 0, nullptr);
+    wgpuDevicePoll(m->device, true, nullptr);
     m->check("binding the buffers");
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
 double WgpuRunner::run(float kappa, std::vector<int32_t> &states)

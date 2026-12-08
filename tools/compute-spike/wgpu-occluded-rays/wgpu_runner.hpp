@@ -20,9 +20,10 @@ public:
     // The adapter in use, its backend and the version of wgpu-native.
     const std::string &description() const;
 
-    // Uploads the buffers the shader reads, in the layouts it declares, for `ray_count` rays.
-    void set_scene(const void *nodes, size_t node_bytes, const void *vertices, size_t vertex_bytes, const void *rays,
-                   size_t ray_bytes, uint32_t ray_count);
+    // Uploads the buffers the shader reads, in the layouts it declares, for `ray_count` rays. Returns the seconds
+    // until the device has them.
+    double set_scene(const void *nodes, size_t node_bytes, const void *vertices, size_t vertex_bytes, const void *rays,
+                     size_t ray_bytes, uint32_t ray_count);
 
     // Runs the shader over the rays of set_scene() and reads the state of each ray into `states`. Returns the
     // seconds from submitting the work to having the states.

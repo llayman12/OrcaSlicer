@@ -200,11 +200,11 @@ jobs:
           set -o pipefail
           icd=$(find "$(brew --prefix molten-vk)/" -name MoltenVK_icd.json | head -n 1)
           echo "MoltenVK: $icd"
-          export VK_ICD_FILENAMES="$icd" VK_DRIVER_FILES="$icd"
+          export VK_ICD_FILENAMES="$icd" VK_DRIVER_FILES="$icd" MVK_CONFIG_LOG_LEVEL=3
           "$RUNNER_TEMP/spike/spike" --vulkan optional --shaders "$RUNNER_TEMP/spike" \
             --json "$RUNNER_TEMP/spike/results_moltenvk.json" \
             --mesh blob:16000 --mesh boxes --mesh obj:tests/data/frog_legs.obj --mesh obj:tests/data/extruder_idler.obj \
-            --mesh blob:200000 | tee "$RUNNER_TEMP/spike/results_moltenvk.txt"
+            --mesh blob:200000 2>&1 | tee "$RUNNER_TEMP/spike/results_moltenvk.txt"
 
       - name: Publish the results
         if: ${{ !cancelled() }}
