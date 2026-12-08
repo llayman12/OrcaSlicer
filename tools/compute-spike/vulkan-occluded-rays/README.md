@@ -41,7 +41,8 @@ not look for one; both are for a build with wgpu.
 numbers. The exit status is 0 when every answer that has to equal the CPU's does: all of the double-precision
 shader's, and those the single-precision shader gives at a margin of 16 or more. `--mirror report` takes the
 double-precision shader out of that: on arm64 the compiler fuses multiplications and additions of the CPU
-code, and the shader that repeats its operations one by one then differs from it (`docs/compute-backend/SPIKE_ARM64.md`).
+code, and the shader that repeats its operations one by one then differs from it
+(`docs/compute-backend/SPIKE_ARM64.md`).
 
 With `WGPU_DIR` set to an unpacked [wgpu-native](https://github.com/gfx-rs/wgpu-native) release, `build.sh`
 also builds in the WGSL translation of the single-precision shader, and the program runs it through wgpu beside

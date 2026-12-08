@@ -40,7 +40,7 @@ jobs:
         # The builds after them forbid contraction, to show what it changes, and the last also keeps Eigen from
         # using the instruction itself.
         include:
-          - { id: x86_64-g++, runner: ubuntu-24.04, cxx: g++, wgpu: x86_64, mirror: required }
+          - { id: x86_64-g++, runner: ubuntu-24.04, cxx: g++, wgpu: x86_64, mirror: required, swiftshader: true }
           - { id: x86_64-clang++, runner: ubuntu-24.04, cxx: clang++, wgpu: x86_64, mirror: required }
           - { id: arm64-g++, runner: ubuntu-24.04-arm, cxx: g++, wgpu: aarch64, mirror: report }
           - { id: arm64-clang++, runner: ubuntu-24.04-arm, cxx: clang++, wgpu: aarch64, mirror: report }
@@ -114,6 +114,21 @@ jobs:
             --mesh blob:16000 --mesh boxes --mesh obj:tests/data/frog_legs.obj --mesh obj:tests/data/extruder_idler.obj \
             --mesh blob:200000 | tee "$RUNNER_TEMP/spike/results.txt"
 
+      # A second software driver, with a shader compiler of its own: SwiftShader, which the Chrome of the runner
+      # image brings along. A step of its own, so that trouble with it does not take the result above with it.
+      - name: Compare the shaders with the CPU code on SwiftShader
+        if: ${{ !cancelled() && matrix.swiftshader }}
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          icd=$(find /opt/google /opt/microsoft -name vk_swiftshader_icd.json 2>/dev/null | head -n 1)
+          echo "SwiftShader: $icd"
+          export VK_ICD_FILENAMES="$icd" VK_DRIVER_FILES="$icd"
+          "$RUNNER_TEMP/spike/spike" --mirror ${{ matrix.mirror }} --shaders "$RUNNER_TEMP/spike" \
+            --json "$RUNNER_TEMP/spike/results_swiftshader.json" \
+            --mesh blob:16000 --mesh boxes --mesh obj:tests/data/frog_legs.obj --mesh obj:tests/data/extruder_idler.obj \
+            --mesh blob:200000 2>&1 | tee "$RUNNER_TEMP/spike/results_swiftshader.txt"
+
       - name: Publish the results
         if: ${{ !cancelled() }}
         run: |
@@ -122,6 +137,12 @@ jobs:
             echo '```'
             cat "$RUNNER_TEMP/spike/results.txt"
             echo '```'
+            if [ -e "$RUNNER_TEMP/spike/results_swiftshader.txt" ]; then
+              echo '## On SwiftShader'
+              echo '```'
+              cat "$RUNNER_TEMP/spike/results_swiftshader.txt"
+              echo '```'
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the results
@@ -129,9 +150,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: compute-spike-vulkan-${{ matrix.id }}-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/spike/results.txt
-            ${{ runner.temp }}/spike/results.json
+          path: ${{ runner.temp }}/spike/results*
           retention-days: 30
           if-no-files-found: error
 
@@ -492,9 +511,12 @@ jobs:
             --mesh blob:200000 | Tee-Object "$out\results.txt"
           exit $LASTEXITCODE
 
+      # On arm64 wgpu found no adapter with DXC; its debug messages say why a backend did not start.
       - name: The same with the DXC shader compiler
         if: ${{ !cancelled() }}
         timeout-minutes: 20
+        env:
+          SPIKE_WGPU_LOG: ${{ matrix.arch == 'arm64' && 'debug' || '' }}
         run: |
           $out = "$env:RUNNER_TEMP\spike"
           & "$out\spike.exe" --vulkan off --wgpu-backend dx12-dxc --shaders $out --json "$out\results_dxc.json" `

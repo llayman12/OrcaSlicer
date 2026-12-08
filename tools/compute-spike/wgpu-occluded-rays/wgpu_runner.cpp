@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -101,8 +102,13 @@ struct WgpuRunner::Impl
 
 WgpuRunner::WgpuRunner(const std::string &backend, const std::string &wanted_adapter, const std::string &wgsl) : m(new Impl)
 {
+    // wgpu's warnings and errors, or more with SPIKE_WGPU_LOG=info|debug|trace. Why a backend did not start is
+    // a debug message.
+    const char       *wanted_log = std::getenv("SPIKE_WGPU_LOG");
+    const std::string log        = wanted_log != nullptr ? wanted_log : "";
     wgpuSetLogCallback(on_log, nullptr);
-    wgpuSetLogLevel(WGPULogLevel_Warn);
+    wgpuSetLogLevel(log == "trace" ? WGPULogLevel_Trace : log == "debug" ? WGPULogLevel_Debug :
+                    log == "info" ? WGPULogLevel_Info : WGPULogLevel_Warn);
 
     // One backend, so that it is known what the shader ran on. On Linux that is Vulkan, where the adapters are
     // the devices the Vulkan shaders run on.
