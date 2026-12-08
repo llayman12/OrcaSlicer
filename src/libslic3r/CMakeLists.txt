@@ -615,6 +615,15 @@ if (SLIC3R_CAD)
         )
 endif ()
 
+# The GPU backend of the compute ops. Without it the dispatcher of Compute/ has no backend and the CPU runs every op.
+if (ORCA_ENABLE_GPU_COMPUTE)
+    list(APPEND lisbslic3r_sources
+            Compute/OccludedRaysWgsl.hpp
+            Compute/WgpuBackend.cpp
+            Compute/WgpuBackend.hpp
+        )
+endif ()
+
 if (APPLE)
     list(APPEND lisbslic3r_sources
             MacUtils.mm
@@ -833,6 +842,13 @@ endif()
 
 if (SLIC3R_CAD)
     target_link_libraries(libslic3r PUBLIC SLVS::slvs)
+endif ()
+
+if (ORCA_ENABLE_GPU_COMPUTE)
+    include(WgpuNative)
+    target_link_libraries(libslic3r PRIVATE WgpuNative::wgpu_native)
+    # Public, for the tests of the backend.
+    target_compile_definitions(libslic3r PUBLIC ORCA_GPU_COMPUTE)
 endif ()
 
 if(WIN32)

@@ -2,10 +2,16 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/catch_message.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <cstdlib>
+#include <exception>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <admesh/stl.h>
@@ -14,6 +20,9 @@
 #include "libslic3r/Compute/Backend.hpp"
 #include "libslic3r/Compute/Dispatcher.hpp"
 #include "libslic3r/Compute/OccludedRays.hpp"
+#ifdef ORCA_GPU_COMPUTE
+#include "libslic3r/Compute/WgpuBackend.hpp"
+#endif
 #include "libslic3r/Point.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/TriangleSetSampling.hpp"
@@ -301,3 +310,188 @@ TEST_CASE("The dispatcher does not make a backend under CpuOnly", "[Compute]")
     CHECK(scene.count(dispatcher) == std::vector<int>{ 1 });
     CHECK(made == 0);
 }
+
+#ifdef ORCA_GPU_COMPUTE
+
+namespace {
+
+// The wgpu backend on the device the machine has, which may be a software device. A machine without a device
+// skips the test, unless ORCA_COMPUTE_TEST_REQUIRE_DEVICE is set: then it fails, for the runs that have to have one.
+std::shared_ptr<Compute::Backend> wgpu_backend_or_skip(Compute::WgpuBackendOptions options = {})
+{
+    options.allow_software_device = true;
+    std::string                       why_not;
+    std::shared_ptr<Compute::Backend> backend = Compute::make_wgpu_backend(options, why_not);
+    if (backend == nullptr) {
+        if (std::getenv("ORCA_COMPUTE_TEST_REQUIRE_DEVICE") != nullptr)
+            FAIL("no device: " << why_not);
+        SKIP("no device: " << why_not);
+    }
+    return backend;
+}
+
+// Directions spread over the half of the sphere around +Z, where the seam placer casts its rays.
+std::vector<Vec3f> hemisphere(size_t count)
+{
+    std::vector<Vec3f> directions;
+    for (size_t i = 0; i < count; ++i) {
+        const float z      = (float(i) + 0.5f) / float(count);
+        const float radius = std::sqrt(1.f - z * z);
+        const float angle  = 2.4f * float(i); // about the golden angle, so no two directions line up
+        directions.emplace_back(radius * std::cos(angle), radius * std::sin(angle), z);
+    }
+    return directions;
+}
+
+// A hundred boxes of different heights, 4 mm apart, so that each occludes rays of its neighbours. The samples are
+// spread over their surface as the seam placer spreads them, with 25 rays each.
+struct BoxField
+{
+    indexed_triangle_set             mesh;
+    AABBTreeIndirect::Tree<3, float> tree;
+    TriangleSetSamples               samples;
+    std::vector<Vec3f>               directions = hemisphere(25);
+
+    explicit BoxField(size_t sample_count)
+    {
+        for (int x = 0; x < 10; ++x)
+            for (int y = 0; y < 10; ++y) {
+                indexed_triangle_set box = its_make_cube(8., 8., 4. + 3. * double((7 * x + 13 * y) % 11));
+                for (stl_vertex &vertex : box.vertices)
+                    vertex += Vec3f(12.f * float(x), 12.f * float(y), 0.f);
+                its_merge(mesh, box);
+            }
+        tree    = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(mesh.vertices, mesh.indices);
+        samples = sample_its_uniform_parallel(sample_count, mesh);
+    }
+
+    Compute::OccludedRaysQuery query() const { return { mesh, tree, mesh.indices.size(), samples, directions }; }
+};
+
+} // namespace
+
+TEST_CASE("The wgpu backend counts what the CPU counts", "[Compute][Wgpu]")
+{
+    const std::shared_ptr<Compute::Backend> backend = wgpu_backend_or_skip();
+    const BoxField                          field(4000);
+    const std::vector<int>                  expected = Compute::count_occluded_rays(field.query());
+    // The field occludes some rays of a sample and not all of them.
+    REQUIRE(*std::max_element(expected.begin(), expected.end()) > 0);
+    REQUIRE(*std::min_element(expected.begin(), expected.end()) < 25);
+
+    std::vector<int> counts;
+    REQUIRE(backend->count_occluded_rays(field.query(), counts));
+    CHECK(counts == expected);
+}
+
+TEST_CASE("The wgpu backend counts the same when the rays take several runs of the shader", "[Compute][Wgpu]")
+{
+    Compute::WgpuBackendOptions options;
+    options.max_rays_per_batch = 1000; // 40 samples
+    const std::shared_ptr<Compute::Backend> backend = wgpu_backend_or_skip(options);
+    const BoxField                          field(500);
+
+    std::vector<int> counts;
+    REQUIRE(backend->count_occluded_rays(field.query(), counts));
+    CHECK(counts == Compute::count_occluded_rays(field.query()));
+}
+
+TEST_CASE("The wgpu backend counts a sample whose rays it cannot send to the device as the CPU does", "[Compute][Wgpu]")
+{
+    const std::shared_ptr<Compute::Backend> backend = wgpu_backend_or_skip();
+    // A plate of 1.8 km, with the samples under its middle.
+    indexed_triangle_set mesh = its_make_cube(1.8e6, 1.8e6, 10.);
+    for (stl_vertex &vertex : mesh.vertices)
+        vertex -= Vec3f(9e5f, 9e5f, 0.f);
+    const auto tree = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(mesh.vertices, mesh.indices);
+    const std::vector<Vec3f> directions = hemisphere(25);
+    TriangleSetSamples       samples;
+    add_sample(samples, Vec3f(3.f, 6.f, -5.f), up);    // close under the plate, which occludes all its rays
+    add_sample(samples, Vec3f(3.f, 6.f, -1.5e6f), up); // too far away for the bounds of the shader; its steep rays reach the plate
+    add_sample(samples, Vec3f(3.f, 6.f, -5.f), Vec3f::Zero());                           // without a normal
+    add_sample(samples, Vec3f(std::numeric_limits<float>::quiet_NaN(), 6.f, -5.f), up); // without a position
+    const Compute::OccludedRaysQuery query{ mesh, tree, mesh.indices.size(), samples, directions };
+    const std::vector<int>           expected = Compute::count_occluded_rays(query);
+    REQUIRE(expected[0] == 25);
+    REQUIRE(expected[1] > 0);
+
+    std::vector<int> counts;
+    REQUIRE(backend->count_occluded_rays(query, counts));
+    CHECK(counts == expected);
+}
+
+TEST_CASE("The wgpu backend answers ops from several threads at once", "[Compute][Wgpu]")
+{
+    const std::shared_ptr<Compute::Backend> backend = wgpu_backend_or_skip();
+    const BoxField                          field(500);
+
+    std::vector<std::vector<int>> counts(4);
+    std::vector<std::string>      failures(counts.size(), "not run");
+    std::vector<std::thread>      threads;
+    for (size_t t = 0; t < counts.size(); ++t)
+        threads.emplace_back([&backend, &field, &counts, &failures, t] {
+            try {
+                failures[t] = backend->count_occluded_rays(field.query(), counts[t]) ? "" : "no result";
+            } catch (const std::exception &e) {
+                failures[t] = e.what();
+            }
+        });
+    for (std::thread &thread : threads)
+        thread.join();
+
+    const std::vector<int> expected = Compute::count_occluded_rays(field.query());
+    for (size_t t = 0; t < counts.size(); ++t) {
+        CHECK(failures[t] == "");
+        CHECK(counts[t] == expected);
+    }
+}
+
+TEST_CASE("The wgpu backend leaves a query with negative volumes to the CPU", "[Compute][Wgpu]")
+{
+    const std::shared_ptr<Compute::Backend> backend = wgpu_backend_or_skip();
+    const BoxField                          field(100);
+    // The last box bounds a negative volume.
+    const Compute::OccludedRaysQuery query{ field.mesh, field.tree, field.mesh.indices.size() - 12, field.samples, field.directions };
+
+    CHECK(backend->fit(query) == Compute::Fit::Unsupported);
+    std::vector<int> counts;
+    CHECK_FALSE(backend->count_occluded_rays(query, counts));
+}
+
+TEST_CASE("The wgpu backend leaves a mesh beyond the coordinates its shader can bound to the CPU", "[Compute][Wgpu]")
+{
+    const std::shared_ptr<Compute::Backend> backend = wgpu_backend_or_skip();
+    const indexed_triangle_set              mesh    = box_at(Vec3f(2e6f, 0.f, 0.f));
+    const auto         tree = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(mesh.vertices, mesh.indices);
+    TriangleSetSamples samples;
+    add_sample(samples, Vec3f(2e6f, 6.f, -5.f), up);
+
+    CHECK(backend->fit({ mesh, tree, mesh.indices.size(), samples, along_normal }) == Compute::Fit::Unsupported);
+}
+
+TEST_CASE("A wgpu device that does not answer in time is given up on, and the CPU answers", "[Compute][Wgpu]")
+{
+    Compute::WgpuBackendOptions options;
+    options.timeout_seconds = 0.; // no device answers in no time
+    const std::shared_ptr<Compute::Backend> backend = wgpu_backend_or_skip(options);
+    const BoxField                          field(200);
+    Compute::Dispatcher                     dispatcher;
+    dispatcher.set_preference(Compute::Preference::GpuPreferred);
+    dispatcher.set_backend(backend);
+
+    CHECK(dispatcher.count_occluded_rays(field.query()) == Compute::count_occluded_rays(field.query()));
+    CHECK(backend->fit(field.query()) == Compute::Fit::Unsupported);
+}
+
+TEST_CASE("No wgpu backend is made of a device the machine does not have", "[Compute][Wgpu]")
+{
+    Compute::WgpuBackendOptions options;
+    options.allow_software_device = true;
+    options.device_name           = "a device no machine has";
+    std::string why_not;
+
+    CHECK(Compute::make_wgpu_backend(options, why_not) == nullptr);
+    CHECK_FALSE(why_not.empty());
+}
+
+#endif // ORCA_GPU_COMPUTE

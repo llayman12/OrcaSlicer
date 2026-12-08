@@ -8,8 +8,9 @@ plain data, with no `Print` or `PrintObject` in its signature, so it can be test
 somewhere other than the CPU.
 
 Each op has CPU code, which defines its result. A backend is another way to compute the same result, such
-as a GPU. libslic3r holds the interface of a backend and no backend itself, so today every op runs on the
-CPU.
+as a GPU. A build with the CMake option `ORCA_ENABLE_GPU_COMPUTE` has one backend, which runs the ops as
+compute shaders through wgpu. The option is off by default: libslic3r then holds the interface of a backend
+and no backend, and every op runs on the CPU.
 
 Where an op runs is never a print setting. It changes no config, no config hash and no project file, and
 it must not change the G-code: a backend has to return what the CPU code returns for the same query.
@@ -61,3 +62,61 @@ out of memory tends to stay so, and each failure costs the time of the failed at
 
 The seam placer handles the objects of a print in parallel, so the dispatcher and a backend are called from
 several threads at once.
+
+## The wgpu backend
+
+`WgpuBackend` runs an op as a compute shader through [wgpu-native](https://github.com/gfx-rs/wgpu-native),
+the C library of wgpu: on Vulkan on Linux, on Metal on macOS and on Direct3D 12 on Windows. One shader in
+WGSL, held as a string in `OccludedRaysWgsl.hpp`, serves all three. `cmake/modules/WgpuNative.cmake` takes
+the library from `WGPU_NATIVE_DIR`, or downloads a pinned release and verifies its hash, and links it
+statically, so the application ships no further file.
+
+It picks a discrete GPU before an integrated one, and takes a software device such as Mesa's llvmpipe only
+when told to, as that runs the shader on the CPU and is slower than the CPU code.
+
+### Giving the CPU's answer
+
+GPUs compute in single precision, and Metal has no double precision at all, so the shader cannot repeat
+the CPU code's arithmetic. It does not try to. For every value it computes it carries a bound on the
+rounding error, and it gives each ray one of three states:
+
+- occluded or not occluded, when no rounding within the bounds could change the answer;
+- uncertain otherwise, which is the case for a ray that grazes an edge or a vertex, or a box of the tree.
+
+The backend then runs the CPU code on the uncertain rays. On the meshes measured these are a few dozen rays
+of 750,000, so the CPU's share is small, and every count is the count the CPU code alone would give.
+
+Two functions of `OccludedRays.hpp` make that exact and not merely close. `occluded_rays_of_sample()`
+derives the rays of a sample, and `mesh_occludes_ray()` is the CPU's test of one ray. The CPU op and the
+backend both call them, and neither is inlined, so a build holds one copy of their arithmetic. That matters
+where a compiler may fuse a multiplication and an addition into one instruction with one rounding, as on
+arm64: two copies of the same source can then round differently.
+
+The bounds hold for coordinates up to `occluded_rays_coordinate_limit`. A ray beyond it, or one that is not
+a number, is not sent to the device and goes to the CPU code like an uncertain one, since shader compilers
+may assume that no value is a NaN.
+
+### What it leaves to the CPU
+
+`fit()` answers `Fit::Unsupported` for:
+
+- a query with negative volumes, where the CPU code walks every triangle a ray passes and the shader only
+  knows the first;
+- a mesh beyond the coordinate limit, or one whose tree or triangles exceed the buffer size of the device;
+- a query without triangles, samples or directions;
+- any query once the device is lost or was given up on.
+
+It answers `Fit::Supported` on a software device, and for a query below `faster_from_triangles` or
+`faster_from_rays`, and `Fit::Faster` otherwise.
+
+### Failure
+
+The rays go to the device in batches of at most `max_rays_per_batch`, which bounds the memory of an op,
+and one batch has the device at a time. The backend waits for a batch by polling without blocking in the
+driver. A batch that takes longer than `timeout_seconds` means a driver that hangs: the backend throws,
+answers `Fit::Unsupported` from then on, and releases nothing it holds on the device, since no call into
+that driver can be trusted to return. An error wgpu reports, a lost device and a state the shader did not
+write are thrown as well. The dispatcher turns each into a log line and a run on the CPU.
+
+Two failures are out of the backend's reach. A panic inside wgpu-native ends the process. A driver that
+hangs inside a call that has to block, as when a buffer is created, hangs the op with it.
