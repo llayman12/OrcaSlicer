@@ -30,4 +30,18 @@ struct OccludedRaysQuery
 // to give the same number for every sample.
 std::vector<int> count_occluded_rays(const OccludedRaysQuery &query);
 
+// The two steps of the CPU code for a mesh without negative volumes. A backend takes its rays from the first
+// and gives the rays it cannot decide to the second, so it works on the rays of the CPU code and decides them
+// as the CPU code does. Neither is inlined: a build then holds one copy of their arithmetic, which no compiler
+// can round one way for the CPU code and another way for a backend.
+
+// The rays of one sample: their common origin is returned, and the direction in space of the ray along
+// directions[d] is written to world_directions[d].
+Vec3f occluded_rays_of_sample(const Vec3f &position, const Vec3f &normal, const std::vector<Vec3f> &directions,
+                              Vec3f *world_directions);
+
+// Whether the mesh blocks the ray: the first triangle the ray reaches faces it.
+bool mesh_occludes_ray(const indexed_triangle_set &mesh, const AABBTreeIndirect::Tree<3, float> &tree,
+                       const Vec3f &origin, const Vec3f &direction);
+
 } // namespace Slic3r::Compute
