@@ -26,6 +26,22 @@ WGPU_DIR=/path/to/wgpu-linux-x86_64-release tools/compute-spike/vulkan-occluded-
 /tmp/spike/spike --shaders /tmp/spike --mesh blob:16000 --mesh boxes
 ```
 
-wgpu is limited to its Vulkan backend here, so `--device NAME` picks the same device for both shaders. For
-each margin the program prints a line for the WGSL shader with the rays it left to the CPU code, its wrong
-answers, and the number of rays whose state is not the Vulkan shader's.
+wgpu uses one backend: Vulkan on Linux, Metal on macOS and Direct3D 12 on Windows, or the one
+`--wgpu-backend vulkan|metal|dx12` names. On Linux `--device NAME` therefore picks the same device for both
+shaders. For each margin the program prints a line for the WGSL shader with the rays it left to the CPU code,
+its wrong answers, and the number of rays whose state is not the Vulkan shader's.
+
+On macOS the libraries come from Homebrew, and the build takes their paths from two variables:
+
+```bash
+brew install tbb boost cereal glslang vulkan-headers vulkan-loader molten-vk
+```
+
+```bash
+CXX=clang++ SPIKE_CXXFLAGS="-isystem $(brew --prefix)/include" SPIKE_LIBS="-L$(brew --prefix)/lib -ltbb -lvulkan" \
+  EIGEN_DIR=/path/to/eigen-5.0.1 WGPU_DIR=/path/to/wgpu-macos-aarch64-release \
+  tools/compute-spike/vulkan-occluded-rays/build.sh /tmp/spike
+```
+
+`--vulkan off` runs the WGSL shader alone. With MoltenVK installed and `VK_ICD_FILENAMES` pointing at its
+`MoltenVK_icd.json`, the Vulkan shader runs on Metal as well and the two are compared.

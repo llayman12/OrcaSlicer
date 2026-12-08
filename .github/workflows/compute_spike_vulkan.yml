@@ -113,9 +113,14 @@ jobs:
           if-no-files-found: error
 
   metal:
-    name: wgpu on Metal (macOS)
-    runs-on: macos-15
+    name: wgpu on Metal (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # GitHub's macOS arm64 runners are often short; one of these is enough for the result.
+        runner: [macos-14, macos-15, macos-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -209,7 +214,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
-          name: compute-spike-metal-${{ github.sha }}
+          name: compute-spike-metal-${{ matrix.runner }}-${{ github.sha }}
           path: ${{ runner.temp }}/spike/results*
           retention-days: 30
           if-no-files-found: error
