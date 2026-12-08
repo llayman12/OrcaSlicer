@@ -4,7 +4,7 @@ name: Compute spike (Vulkan and wgpu)
 #
 # Builds tools/compute-spike/vulkan-occluded-rays against libslic3r's sources, runs its shaders on Mesa's
 # software Vulkan driver, directly and through wgpu, and fails when a shader answer that has to equal the CPU's
-# does not.
+# does not. A second job runs the wgpu shader on Metal, on the GPU of a macOS runner.
 on:
   workflow_dispatch:
   push:
@@ -109,5 +109,107 @@ jobs:
           path: |
             ${{ runner.temp }}/spike/results.txt
             ${{ runner.temp }}/spike/results.json
+          retention-days: 30
+          if-no-files-found: error
+
+  metal:
+    name: wgpu on Metal (macOS)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          lfs: 'false'
+          sparse-checkout: |
+            tools/compute-spike
+            src/libslic3r
+            deps_src
+            deps/Eigen
+            tests/data
+
+      # Installed on the runner for this job only; none of it becomes a dependency of OrcaSlicer. MoltenVK is
+      # Vulkan on top of Metal, for the Vulkan shader.
+      - name: Install the libraries, the shader compiler and MoltenVK
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: brew install tbb boost cereal glslang vulkan-headers vulkan-loader molten-vk
+
+      - name: Fetch the Eigen release that deps/Eigen pins
+        run: |
+          set -euo pipefail
+          url=$(grep -oE 'https://[^ ]+\.zip' deps/Eigen/Eigen.cmake)
+          sha=$(grep -oE 'SHA256=[0-9a-f]+' deps/Eigen/Eigen.cmake | cut -d= -f2)
+          curl -sSL -o "$RUNNER_TEMP/eigen.zip" "$url"
+          echo "$sha  $RUNNER_TEMP/eigen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/eigen.zip" -d "$RUNNER_TEMP/eigen"
+          echo "EIGEN_DIR=$(echo "$RUNNER_TEMP"/eigen/eigen-*)" >> "$GITHUB_ENV"
+
+      - name: Fetch wgpu-native
+        env:
+          WGPU_NATIVE_VERSION: v29.0.1.1
+          WGPU_NATIVE_SHA256: a5797a37b1adf720bcd5dcffb291edbbd5b7b14be0a3874c28e6393a655a7a3e
+        run: |
+          set -euo pipefail
+          curl -sSL -o "$RUNNER_TEMP/wgpu.zip" \
+            "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU_NATIVE_VERSION/wgpu-macos-aarch64-release.zip"
+          echo "$WGPU_NATIVE_SHA256  $RUNNER_TEMP/wgpu.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$RUNNER_TEMP/wgpu"
+          echo "WGPU_DIR=$RUNNER_TEMP/wgpu" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          prefix=$(brew --prefix)
+          clang++ --version | head -n 1
+          sw_vers
+          sysctl -n machdep.cpu.brand_string hw.ncpu
+          system_profiler SPDisplaysDataType || true
+          CXX=clang++ GLSLANG=glslang SPIKE_CXXFLAGS="-isystem $prefix/include" SPIKE_LIBS="-L$prefix/lib -ltbb -lvulkan" \
+            tools/compute-spike/vulkan-occluded-rays/build.sh "$RUNNER_TEMP/spike"
+
+      - name: Compare the wgpu shader on Metal with the CPU code
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/spike/spike" --vulkan off --shaders "$RUNNER_TEMP/spike" --json "$RUNNER_TEMP/spike/results.json" \
+            --mesh blob:16000 --mesh boxes --mesh obj:tests/data/frog_legs.obj --mesh obj:tests/data/extruder_idler.obj \
+            --mesh blob:200000 | tee "$RUNNER_TEMP/spike/results.txt"
+
+      # The Vulkan shader on the same GPU through MoltenVK, to compare the two ray by ray. A step of its own, so
+      # that trouble with MoltenVK does not take the result above with it.
+      - name: Compare it with the Vulkan shader on MoltenVK
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          icd=$(find "$(brew --prefix molten-vk)/" -name MoltenVK_icd.json | head -n 1)
+          echo "MoltenVK: $icd"
+          export VK_ICD_FILENAMES="$icd" VK_DRIVER_FILES="$icd"
+          "$RUNNER_TEMP/spike/spike" --vulkan optional --shaders "$RUNNER_TEMP/spike" \
+            --json "$RUNNER_TEMP/spike/results_moltenvk.json" \
+            --mesh blob:16000 --mesh boxes --mesh obj:tests/data/frog_legs.obj --mesh obj:tests/data/extruder_idler.obj \
+            --mesh blob:200000 | tee "$RUNNER_TEMP/spike/results_moltenvk.txt"
+
+      - name: Publish the results
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo '## The wgpu shader on Metal against the CPU code'
+            echo '```'
+            cat "$RUNNER_TEMP/spike/results.txt"
+            echo '```'
+            echo '## With the Vulkan shader on MoltenVK'
+            echo '```'
+            cat "$RUNNER_TEMP/spike/results_moltenvk.txt" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: compute-spike-metal-${{ github.sha }}
+          path: ${{ runner.temp }}/spike/results*
           retention-days: 30
           if-no-files-found: error

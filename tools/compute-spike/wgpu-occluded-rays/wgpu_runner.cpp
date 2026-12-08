@@ -23,6 +23,8 @@ std::string text_of(WGPUStringView view)
     return view.length == WGPU_STRLEN ? std::string(view.data) : std::string(view.data, view.length);
 }
 
+void on_log(WGPULogLevel, WGPUStringView message, void *) { std::fprintf(stderr, "wgpu: %s\n", text_of(message).c_str()); }
+
 } // namespace
 
 struct WgpuRunner::Impl
@@ -97,12 +99,23 @@ struct WgpuRunner::Impl
     }
 };
 
-WgpuRunner::WgpuRunner(const std::string &wanted_adapter, const std::string &wgsl) : m(new Impl)
+WgpuRunner::WgpuRunner(const std::string &backend, const std::string &wanted_adapter, const std::string &wgsl) : m(new Impl)
 {
-    // Vulkan only, so that the adapters are the devices the Vulkan shaders run on.
+    wgpuSetLogCallback(on_log, nullptr);
+    wgpuSetLogLevel(WGPULogLevel_Warn);
+
+    // One backend, so that it is known what the shader ran on. On Linux that is Vulkan, where the adapters are
+    // the devices the Vulkan shaders run on.
     WGPUInstanceExtras extras{};
     extras.chain.sType = WGPUSType(WGPUSType_InstanceExtras);
-    extras.backends    = WGPUInstanceBackend_Vulkan;
+    if (backend == "vulkan")
+        extras.backends = WGPUInstanceBackend_Vulkan;
+    else if (backend == "metal")
+        extras.backends = WGPUInstanceBackend_Metal;
+    else if (backend == "dx12")
+        extras.backends = WGPUInstanceBackend_DX12;
+    else
+        throw std::runtime_error("wgpu: no backend named " + backend);
     extras.flags       = WGPUInstanceFlag_Default;
     WGPUInstanceDescriptor instance_info = WGPU_INSTANCE_DESCRIPTOR_INIT;
     instance_info.nextInChain = &extras.chain;
@@ -116,18 +129,22 @@ WgpuRunner::WgpuRunner(const std::string &wanted_adapter, const std::string &wgs
         WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
         wgpuAdapterGetInfo(adapter, &info);
         const std::string name = text_of(info.device);
-        std::printf("wgpu adapter: %s, %s\n", name.c_str(), text_of(info.description).c_str());
+        const char       *kind = info.adapterType == WGPUAdapterType_CPU ? "software" :
+                                 info.adapterType == WGPUAdapterType_IntegratedGPU ? "integrated GPU" :
+                                 info.adapterType == WGPUAdapterType_DiscreteGPU ? "discrete GPU" : "unknown kind";
+        std::printf("wgpu adapter: %s (%s), %s\n", name.c_str(), kind, text_of(info.description).c_str());
         if (m->adapter == nullptr && name.find(wanted_adapter) != std::string::npos) {
             m->adapter = adapter;
             const uint32_t version = wgpuGetVersion();
-            m->description = name + ", wgpu-native " + std::to_string(version >> 24) + "." + std::to_string((version >> 16) & 0xFF)
-                             + "." + std::to_string((version >> 8) & 0xFF) + "." + std::to_string(version & 0xFF);
+            m->description = name + " (" + kind + "), " + backend + " backend, wgpu-native " + std::to_string(version >> 24) + "."
+                             + std::to_string((version >> 16) & 0xFF) + "." + std::to_string((version >> 8) & 0xFF) + "."
+                             + std::to_string(version & 0xFF);
         } else
             wgpuAdapterRelease(adapter);
         wgpuAdapterInfoFreeMembers(info);
     }
     if (m->adapter == nullptr)
-        throw std::runtime_error(wanted_adapter.empty() ? "wgpu: no Vulkan adapter" : "wgpu: no Vulkan adapter named like " + wanted_adapter);
+        throw std::runtime_error("wgpu: no " + backend + " adapter" + (wanted_adapter.empty() ? "" : " named like " + wanted_adapter));
     std::printf("wgpu using:   %s\n", m->description.c_str());
 
     WGPUDeviceDescriptor device_info = WGPU_DEVICE_DESCRIPTOR_INIT;

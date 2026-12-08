@@ -10,13 +10,14 @@
 class WgpuRunner
 {
 public:
-    // Picks the first Vulkan adapter whose name holds `wanted_adapter` and compiles the WGSL source `wgsl`.
-    WgpuRunner(const std::string &wanted_adapter, const std::string &wgsl);
+    // Picks the first adapter of wgpu's `backend` ("vulkan", "metal" or "dx12") whose name holds
+    // `wanted_adapter`, and compiles the WGSL source `wgsl`.
+    WgpuRunner(const std::string &backend, const std::string &wanted_adapter, const std::string &wgsl);
     ~WgpuRunner();
     WgpuRunner(const WgpuRunner &)            = delete;
     WgpuRunner &operator=(const WgpuRunner &) = delete;
 
-    // The adapter in use and the version of wgpu-native.
+    // The adapter in use, its backend and the version of wgpu-native.
     const std::string &description() const;
 
     // Uploads the buffers the shader reads, in the layouts it declares, for `ray_count` rays.

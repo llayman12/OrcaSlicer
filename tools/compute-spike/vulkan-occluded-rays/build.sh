@@ -35,7 +35,13 @@ wgpu_libs=()
 if [ -n "${WGPU_DIR:-}" ]; then
     cp "$here/../wgpu-occluded-rays/occluded_f32.wgsl" "$out/"
     wgpu_sources=(-DSPIKE_WGPU -isystem "$WGPU_DIR/include" "$here/../wgpu-occluded-rays/wgpu_runner.cpp")
-    wgpu_libs=("$WGPU_DIR/lib/libwgpu_native.a" -ldl -lm)
+    # What the static library needs from the system: the libraries its shared build is linked to.
+    if [ "$(uname -s)" = Darwin ]; then
+        wgpu_libs=("$WGPU_DIR/lib/libwgpu_native.a" -framework Metal -framework QuartzCore -framework Foundation
+                   -framework CoreFoundation -lobjc -liconv)
+    else
+        wgpu_libs=("$WGPU_DIR/lib/libwgpu_native.a" -ldl -lm)
+    fi
 fi
 
 # No -ffast-math and no -march: the arithmetic has to be the arithmetic of the shipped build.

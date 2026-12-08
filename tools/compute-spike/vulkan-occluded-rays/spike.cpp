@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -419,6 +420,20 @@ struct Gpu
         app.apiVersion       = VK_API_VERSION_1_1;
         VkInstanceCreateInfo instance_info{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
         instance_info.pApplicationInfo = &app;
+        // MoltenVK, Vulkan on top of Metal, is a "portability" driver: the loader lists it only on request.
+        uint32_t extension_count = 0;
+        check(vkEnumerateInstanceExtensionProperties(nullptr, &extension_count, nullptr), "vkEnumerateInstanceExtensionProperties");
+        std::vector<VkExtensionProperties> extensions(extension_count);
+        check(vkEnumerateInstanceExtensionProperties(nullptr, &extension_count, extensions.data()),
+              "vkEnumerateInstanceExtensionProperties");
+        std::vector<const char *> instance_extensions;
+        for (const VkExtensionProperties &extension : extensions)
+            if (std::strcmp(extension.extensionName, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0) {
+                instance_extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+                instance_info.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+            }
+        instance_info.enabledExtensionCount   = uint32_t(instance_extensions.size());
+        instance_info.ppEnabledExtensionNames = instance_extensions.data();
         check(vkCreateInstance(&instance_info, nullptr, &instance), "vkCreateInstance");
 
         uint32_t count = 0;
@@ -462,10 +477,21 @@ struct Gpu
         queue_info.pQueuePriorities = &priority;
         VkPhysicalDeviceFeatures enabled{};
         enabled.shaderFloat64 = features.shaderFloat64;
+        // A portability driver wants this extension enabled when it has it.
+        check(vkEnumerateDeviceExtensionProperties(physical, nullptr, &extension_count, nullptr), "vkEnumerateDeviceExtensionProperties");
+        extensions.resize(extension_count);
+        check(vkEnumerateDeviceExtensionProperties(physical, nullptr, &extension_count, extensions.data()),
+              "vkEnumerateDeviceExtensionProperties");
+        std::vector<const char *> device_extensions;
+        for (const VkExtensionProperties &extension : extensions)
+            if (std::strcmp(extension.extensionName, "VK_KHR_portability_subset") == 0)
+                device_extensions.push_back("VK_KHR_portability_subset");
         VkDeviceCreateInfo device_info{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
-        device_info.queueCreateInfoCount = 1;
-        device_info.pQueueCreateInfos    = &queue_info;
-        device_info.pEnabledFeatures     = &enabled;
+        device_info.queueCreateInfoCount    = 1;
+        device_info.pQueueCreateInfos       = &queue_info;
+        device_info.pEnabledFeatures        = &enabled;
+        device_info.enabledExtensionCount   = uint32_t(device_extensions.size());
+        device_info.ppEnabledExtensionNames = device_extensions.data();
         check(vkCreateDevice(physical, &device_info, nullptr, &device), "vkCreateDevice");
         vkGetDeviceQueue(device, queue_family, 0, &queue);
 
@@ -821,17 +847,21 @@ Tally tally(const int32_t *states, const Scene &scene, const Rays &rays, const s
 
 // The shader that answers in single precision where it is certain of the answer: how many rays does it leave to
 // the CPU code, and is every answer it gives the CPU's? With `wgpu`, the same for its WGSL translation, and
-// whether the two give every ray the same state.
-void compare_occlusion(Gpu &gpu, const std::vector<uint32_t> &shader, WgpuRunner *wgpu, const Scene &scene,
+// whether the two give every ray the same state. Either of `gpu` and `wgpu` may be null.
+void compare_occlusion(Gpu *gpu, const std::vector<uint32_t> &shader, WgpuRunner *wgpu, const Scene &scene,
                        const std::string &ray_set, const Rays &rays, const std::vector<int> &cpu_hits,
                        const std::vector<double> &margins, Report &report)
 {
     const std::vector<GpuNode> nodes     = gpu_nodes(scene.tree);
     const std::vector<GpuVec4> triangles = gpu_triangles(scene.mesh);
     const std::vector<GpuVec4> packed    = gpu_rays(rays);
-    const std::vector<Buffer>  bound{ gpu.make_buffer(nodes), gpu.make_buffer(triangles), gpu.make_buffer(packed),
-                                      gpu.make_buffer(nullptr, rays.size() * sizeof(int32_t)) };
-    const int32_t             *states = static_cast<const int32_t *>(bound.back().mapped);
+    std::vector<Buffer>        bound;
+    const int32_t             *states = nullptr;
+    if (gpu != nullptr) {
+        bound  = { gpu->make_buffer(nodes), gpu->make_buffer(triangles), gpu->make_buffer(packed),
+                   gpu->make_buffer(nullptr, rays.size() * sizeof(int32_t)) };
+        states = static_cast<const int32_t *>(bound.back().mapped);
+    }
 #ifdef SPIKE_WGPU
     std::vector<int32_t> wgsl_states;
     if (wgpu != nullptr)
@@ -844,52 +874,63 @@ void compare_occlusion(Gpu &gpu, const std::vector<uint32_t> &shader, WgpuRunner
             float    kappa;
             uint32_t ray_count;
         } params{ float(margin * 0x1p-24), uint32_t(rays.size()) };
-        // No valid state, so that a ray the shader does not write shows.
-        std::memset(bound.back().mapped, 0xFF, rays.size() * sizeof(int32_t));
-        const double gpu_seconds = gpu.run(shader, bound, &params, sizeof(params), uint32_t(rays.size()));
-        const Tally  glsl        = tally(states, scene, rays, cpu_hits, margin >= sound_margin);
-        std::printf("  %-22s float32, margin %5g: %8.4f%% of the rays left to the CPU, %zu wrong answers (shader %.2f s)\n",
-                    ray_set.c_str(), margin, 100. * double(glsl.uncertain) / double(rays.size()), glsl.wrong, gpu_seconds);
-        std::ostringstream row;
-        row << "{\"mesh\": \"" << scene.name << "\", \"triangles\": " << scene.mesh.indices.size() << ", \"rays\": \"" << ray_set
-            << "\", \"shader\": \"occluded_f32\", \"margin\": " << margin << ", \"ray_count\": " << rays.size()
-            << ", \"uncertain\": " << glsl.uncertain << ", \"wrong\": " << glsl.wrong << ", \"shader_seconds\": " << gpu_seconds
-            << "}";
-        report.add(row.str());
-        report.all_same = report.all_same && (glsl.wrong == 0 || margin < sound_margin);
+        if (gpu != nullptr) {
+            // No valid state, so that a ray the shader does not write shows.
+            std::memset(bound.back().mapped, 0xFF, rays.size() * sizeof(int32_t));
+            const double gpu_seconds = gpu->run(shader, bound, &params, sizeof(params), uint32_t(rays.size()));
+            const Tally  glsl        = tally(states, scene, rays, cpu_hits, margin >= sound_margin);
+            std::printf("  %-22s float32, margin %5g: %8.4f%% of the rays left to the CPU, %zu wrong answers (shader %.2f s)\n",
+                        ray_set.c_str(), margin, 100. * double(glsl.uncertain) / double(rays.size()), glsl.wrong, gpu_seconds);
+            std::ostringstream row;
+            row << "{\"mesh\": \"" << scene.name << "\", \"triangles\": " << scene.mesh.indices.size() << ", \"rays\": \""
+                << ray_set << "\", \"shader\": \"occluded_f32\", \"margin\": " << margin << ", \"ray_count\": " << rays.size()
+                << ", \"uncertain\": " << glsl.uncertain << ", \"wrong\": " << glsl.wrong << ", \"shader_seconds\": "
+                << gpu_seconds << "}";
+            report.add(row.str());
+            report.all_same = report.all_same && (glsl.wrong == 0 || margin < sound_margin);
+        }
 
 #ifdef SPIKE_WGPU
         if (wgpu == nullptr)
             continue;
         const double wgsl_seconds = wgpu->run(params.kappa, wgsl_states);
         const Tally  wgsl         = tally(wgsl_states.data(), scene, rays, cpu_hits, margin >= sound_margin);
-        size_t       unlike       = 0;
-        for (size_t ray = 0; ray < rays.size(); ++ray)
-            unlike += wgsl_states[ray] != states[ray];
-        std::printf("  %-22s through wgpu,    %5g: %8.4f%% of the rays left to the CPU, %zu wrong answers, %zu states "
-                    "unlike the Vulkan shader's (shader %.2f s)\n",
-                    ray_set.c_str(), margin, 100. * double(wgsl.uncertain) / double(rays.size()), wgsl.wrong, unlike, wgsl_seconds);
+        std::printf("  %-22s through wgpu,    %5g: %8.4f%% of the rays left to the CPU, %zu wrong answers", ray_set.c_str(), margin,
+                    100. * double(wgsl.uncertain) / double(rays.size()), wgsl.wrong);
         std::ostringstream wgsl_row;
         wgsl_row << "{\"mesh\": \"" << scene.name << "\", \"triangles\": " << scene.mesh.indices.size() << ", \"rays\": \""
                  << ray_set << "\", \"shader\": \"occluded_f32_wgsl\", \"margin\": " << margin << ", \"ray_count\": " << rays.size()
-                 << ", \"uncertain\": " << wgsl.uncertain << ", \"wrong\": " << wgsl.wrong << ", \"unlike_vulkan\": " << unlike
-                 << ", \"shader_seconds\": " << wgsl_seconds << "}";
+                 << ", \"uncertain\": " << wgsl.uncertain << ", \"wrong\": " << wgsl.wrong;
+        if (states != nullptr) {
+            size_t unlike = 0;
+            for (size_t ray = 0; ray < rays.size(); ++ray)
+                unlike += wgsl_states[ray] != states[ray];
+            std::printf(", %zu states unlike the Vulkan shader's", unlike);
+            wgsl_row << ", \"unlike_vulkan\": " << unlike;
+        }
+        std::printf(" (shader %.2f s)\n", wgsl_seconds);
+        wgsl_row << ", \"shader_seconds\": " << wgsl_seconds << "}";
         report.add(wgsl_row.str());
         report.all_same = report.all_same && (wgsl.wrong == 0 || margin < sound_margin);
 #endif
     }
-    gpu.release_buffers();
+    if (gpu != nullptr)
+        gpu->release_buffers();
 }
 
-void run_scene(Gpu &gpu, WgpuRunner *wgpu, const std::string &shader_dir, const Scene &scene, size_t sample_count,
+// Either of `gpu` and `wgpu` may be null: the shaders that need it are skipped.
+void run_scene(Gpu *gpu, WgpuRunner *wgpu, const std::string &shader_dir, const Scene &scene, size_t sample_count,
                const std::vector<double> &margins, Report &report)
 {
     std::printf("%s: %zu triangles\n", scene.name.c_str(), scene.mesh.indices.size());
-    const std::vector<uint32_t> first_hit_f64 = gpu.features.shaderFloat64 ? load_spirv(shader_dir + "/first_hit_f64.spv") :
-                                                                             std::vector<uint32_t>();
-    if (first_hit_f64.empty())
-        std::printf("  the device has no 64-bit floats in shaders: the float64 mirror is skipped\n");
-    const std::vector<uint32_t> occluded_f32 = load_spirv(shader_dir + "/occluded_f32.spv");
+    std::vector<uint32_t> first_hit_f64, occluded_f32;
+    if (gpu != nullptr) {
+        occluded_f32 = load_spirv(shader_dir + "/occluded_f32.spv");
+        if (gpu->features.shaderFloat64)
+            first_hit_f64 = load_spirv(shader_dir + "/first_hit_f64.spv");
+        else
+            std::printf("  the Vulkan device has no 64-bit floats in shaders: the float64 mirror is skipped\n");
+    }
 
     // The query of the seam placer: SeamPlacer::raycasting_visibility_samples_count samples, 25 directions each.
     const TriangleSetSamples samples    = sample_its_uniform_parallel(sample_count, scene.mesh);
@@ -919,9 +960,14 @@ void run_scene(Gpu &gpu, WgpuRunner *wgpu, const std::string &shader_dir, const 
     }
     std::printf("  the op: %zu samples, %zu rays, %zu occluded, %.2f s on the CPU\n", samples.positions.size(), rays.size(),
                 occluded_rays, op_seconds);
+    std::ostringstream row;
+    row << "{\"mesh\": \"" << scene.name << "\", \"triangles\": " << scene.mesh.indices.size()
+        << ", \"rays\": \"seam placer\", \"shader\": \"cpu_op\", \"ray_count\": " << rays.size() << ", \"occluded\": "
+        << occluded_rays << ", \"cpu_seconds\": " << op_seconds << "}";
+    report.add(row.str());
 
     if (! first_hit_f64.empty())
-        compare_first_hits(gpu, first_hit_f64, scene, "seam placer", rays, cpu_hits, cpu_seconds, report);
+        compare_first_hits(*gpu, first_hit_f64, scene, "seam placer", rays, cpu_hits, cpu_seconds, report);
     compare_occlusion(gpu, occluded_f32, wgpu, scene, "seam placer", rays, cpu_hits, margins, report);
 
     const Rays aimed = rays_at_vertices_and_edges(scene.mesh, rays.size() / 4);
@@ -929,7 +975,7 @@ void run_scene(Gpu &gpu, WgpuRunner *wgpu, const std::string &shader_dir, const 
     const std::vector<int> aimed_hits    = cpu_first_hits(scene.mesh, scene.tree, aimed);
     const double           aimed_seconds = seconds_since(start);
     if (! first_hit_f64.empty())
-        compare_first_hits(gpu, first_hit_f64, scene, "at vertices and edges", aimed, aimed_hits, aimed_seconds, report);
+        compare_first_hits(*gpu, first_hit_f64, scene, "at vertices and edges", aimed, aimed_hits, aimed_seconds, report);
     compare_occlusion(gpu, occluded_f32, wgpu, scene, "at vertices and edges", aimed, aimed_hits, margins, report);
 }
 
@@ -938,6 +984,16 @@ void run_scene(Gpu &gpu, WgpuRunner *wgpu, const std::string &shader_dir, const 
 int main(int argc, char **argv)
 {
     std::string              shader_dir = ".", device, json_path;
+    // "required", "optional" (go on without a Vulkan device) or "off".
+    std::string              vulkan = "required";
+    // The backend of wgpu that belongs to the system.
+#if defined(__APPLE__)
+    std::string wgpu_backend = "metal";
+#elif defined(_WIN32)
+    std::string wgpu_backend = "dx12";
+#else
+    std::string wgpu_backend = "vulkan";
+#endif
     std::vector<std::string> meshes;
     size_t                   sample_count = 30000; // SeamPlacer::raycasting_visibility_samples_count
     std::vector<double>      margins{ 0., 1., 4., 16., 64., 256. };
@@ -965,11 +1021,19 @@ int main(int argc, char **argv)
             }
             else if (arg == "--json")
                 json_path = next();
+            else if (arg == "--vulkan") {
+                vulkan = next();
+                if (vulkan != "required" && vulkan != "optional" && vulkan != "off")
+                    throw std::runtime_error("--vulkan takes required, optional or off");
+            }
+            else if (arg == "--wgpu-backend")
+                wgpu_backend = next();
             else
                 throw std::runtime_error("unknown argument " + arg);
         } catch (const std::exception &error) {
             std::fprintf(stderr, "error: %s\nusage: spike [--shaders DIR] [--mesh blob:<triangles>|boxes|obj:<path>]... "
-                                 "[--samples N] [--margins M,M,...] [--device NAME] [--json FILE]\n", error.what());
+                                 "[--samples N] [--margins M,M,...] [--device NAME] [--json FILE] [--vulkan required|optional|off] "
+                                 "[--wgpu-backend vulkan|metal|dx12]\n", error.what());
             return 2;
         }
     }
@@ -977,7 +1041,15 @@ int main(int argc, char **argv)
         meshes = { "blob:16000", "boxes" };
 
     try {
-        Gpu         gpu(device);
+        std::unique_ptr<Gpu> gpu;
+        try {
+            if (vulkan != "off")
+                gpu = std::make_unique<Gpu>(device);
+        } catch (const std::exception &error) {
+            if (vulkan == "required")
+                throw;
+            std::printf("Vulkan: %s. The Vulkan shaders are skipped.\n", error.what());
+        }
         WgpuRunner *wgpu = nullptr;
         std::string wgpu_description;
 #ifdef SPIKE_WGPU
@@ -986,19 +1058,21 @@ int main(int argc, char **argv)
             throw std::runtime_error("cannot open " + shader_dir + "/occluded_f32.wgsl");
         std::ostringstream wgsl;
         wgsl << wgsl_file.rdbuf();
-        WgpuRunner wgpu_runner(device, wgsl.str());
+        WgpuRunner wgpu_runner(wgpu_backend, device, wgsl.str());
         wgpu             = &wgpu_runner;
         wgpu_description = wgpu_runner.description();
 #endif
+        if (gpu == nullptr && wgpu == nullptr)
+            throw std::runtime_error("no Vulkan device and no wgpu: nothing to run");
         Report report;
         for (const std::string &spec : meshes) {
             Scene scene{ spec, make_mesh(spec), {} };
             scene.tree = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(scene.mesh.vertices, scene.mesh.indices);
-            run_scene(gpu, wgpu, shader_dir, scene, sample_count, margins, report);
+            run_scene(gpu.get(), wgpu, shader_dir, scene, sample_count, margins, report);
         }
         if (! json_path.empty()) {
             std::ofstream out(json_path);
-            out << "{\"device\": \"" << gpu.properties.deviceName << "\", \"wgpu\": \"" << wgpu_description
+            out << "{\"device\": \"" << (gpu != nullptr ? gpu->properties.deviceName : "") << "\", \"wgpu\": \"" << wgpu_description
                 << "\", \"results\": [\n" << report.json.str() << "\n]}\n";
         }
         std::printf("%s\n", report.all_same ? "Every answer the shaders have to get right equals the CPU's." :
