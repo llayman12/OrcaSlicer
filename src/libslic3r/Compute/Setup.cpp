@@ -1,5 +1,6 @@
 #include "Setup.hpp"
 
+#include <chrono>
 #include <cstdlib>
 #include <memory>
 #include <stdexcept>
@@ -47,12 +48,15 @@ void setup_gpu_compute_from_environment()
     Dispatcher &dispatcher = Dispatcher::global();
     dispatcher.set_preference(wanted == "gpu" ? Preference::GpuPreferred : Preference::Auto);
     dispatcher.set_backend_factory([options]() {
-        std::string                    why_not;
-        const std::shared_ptr<Backend> backend = make_wgpu_backend(options, why_not);
+        const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        std::string                                 why_not;
+        const std::shared_ptr<Backend>              backend = make_wgpu_backend(options, why_not);
         if (backend == nullptr)
             // The dispatcher logs it and leaves every op to the CPU.
             throw std::runtime_error(why_not);
-        BOOST_LOG_TRIVIAL(info) << "Compute: the backend is " << backend->name();
+        // The first op of the session waits for this, and it is not in the time logged for that op.
+        BOOST_LOG_TRIVIAL(info) << "Compute: the backend is " << backend->name() << ", made in "
+                                << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() << " s";
         // Never released. The dispatcher lives to the end of the process, where a graphics driver may have
         // taken its own state down already, and the backend would release its device into that.
         new std::shared_ptr<Backend>(backend);

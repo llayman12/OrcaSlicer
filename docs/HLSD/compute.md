@@ -134,7 +134,8 @@ hangs inside a call that has to block, as when a buffer is created, hangs the op
 | `ORCA_COMPUTE_DEVICE` | Only a device whose name contains this. |
 | `ORCA_COMPUTE_SOFTWARE_DEVICE` | `1` to take a software device as well. |
 
-It hands the dispatcher a factory, so the device starts with the first op. The log names the device, and at
-level debug it has the rays each op left to the CPU and the parts of its time. The backend is never
+It hands the dispatcher a factory, so the device starts with the first op. The log names the device and the
+time it took to start, which the first op waits for and which is not in that op's own time. At level debug
+it has the rays each op left to the CPU and the parts of its time. The backend is never
 released: the dispatcher lives to the end of the process, where a graphics driver may
 have taken its own state down already.

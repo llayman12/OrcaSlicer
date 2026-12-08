@@ -290,9 +290,10 @@ jobs:
             echo "ops the backend answered: $answered, ops it failed at: $failed"
             for log in "$out"/logs/*.run0.log; do
               awk -v name="$(basename "$log" .run0.log)" '/Compute: count_occluded_rays on .* rays in / { n++; s += $(NF-1) }
-                END { printf "%-26s %3d ops, %8.3f s\n", name, n, s }' "$log"
+                /Compute: the backend is .*, made in / { made = $(NF-1) }
+                END { printf "%-26s %3d ops, %8.3f s, the backend made in %s s\n", name, n, s, made }' "$log"
             done
-            grep -h -m 1 'Compute: the backend is' "$out"/logs/*.log | sort -u | sed 's/^.*Compute: //'
+            grep -h -m 1 'Compute: the backend is' "$out"/logs/*.log | sed 's/^.*Compute: //; s/, made in .*//' | sort -u
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
           [ "$answered" -gt 0 ] || { echo "the backend answered no op" >&2; exit 1; }
