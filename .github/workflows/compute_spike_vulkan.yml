@@ -119,8 +119,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # GitHub's macOS arm64 runners are often short; one of these is enough for the result.
-        runner: [macos-14, macos-15, macos-latest]
+        # GitHub's macOS arm64 runners are often short, so two images are asked for. The Intel runner is another
+        # pool, and shows whether it has a Metal device at all.
+        include:
+          - runner: macos-15
+            wgpu: aarch64
+            wgpu_sha256: a5797a37b1adf720bcd5dcffb291edbbd5b7b14be0a3874c28e6393a655a7a3e
+          - runner: macos-26
+            wgpu: aarch64
+            wgpu_sha256: a5797a37b1adf720bcd5dcffb291edbbd5b7b14be0a3874c28e6393a655a7a3e
+          - runner: macos-15-intel
+            wgpu: x86_64
+            wgpu_sha256: 8e2f7378548ddd0e2cf21e7d864dda46e953f0af724855a33778b85ead206d41
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -154,11 +164,11 @@ jobs:
       - name: Fetch wgpu-native
         env:
           WGPU_NATIVE_VERSION: v29.0.1.1
-          WGPU_NATIVE_SHA256: a5797a37b1adf720bcd5dcffb291edbbd5b7b14be0a3874c28e6393a655a7a3e
+          WGPU_NATIVE_SHA256: ${{ matrix.wgpu_sha256 }}
         run: |
           set -euo pipefail
           curl -sSL -o "$RUNNER_TEMP/wgpu.zip" \
-            "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU_NATIVE_VERSION/wgpu-macos-aarch64-release.zip"
+            "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU_NATIVE_VERSION/wgpu-macos-${{ matrix.wgpu }}-release.zip"
           echo "$WGPU_NATIVE_SHA256  $RUNNER_TEMP/wgpu.zip" | shasum -a 256 -c -
           unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$RUNNER_TEMP/wgpu"
           echo "WGPU_DIR=$RUNNER_TEMP/wgpu" >> "$GITHUB_ENV"
