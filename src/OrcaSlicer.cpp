@@ -95,6 +95,9 @@
 
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/Config.hpp"
+#ifdef ORCA_GPU_COMPUTE
+#include "libslic3r/Compute/Setup.hpp"
+#endif
 #include "libslic3r/FilamentMixer.hpp"
 #include "libslic3r/Preset.hpp"
 #include "libslic3r/Geometry.hpp"
@@ -1228,6 +1231,11 @@ int CLI::run(int argc, char **argv)
             return Slic3r::GUI::Mcp::run_stdio_bridge(argc, argv, []() -> const Slic3r::GUI::CommandCatalog& {
                 return Slic3r::GUI::NativeCommands::instance();
             });
+#endif
+
+#ifdef ORCA_GPU_COMPUTE
+    // The GPU backend of the compute ops, for the slicing of the GUI and of the command line alike.
+    Slic3r::Compute::setup_gpu_compute_from_environment();
 #endif
 
 #ifdef __WXGTK__

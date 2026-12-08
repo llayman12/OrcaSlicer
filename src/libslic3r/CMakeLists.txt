@@ -619,6 +619,8 @@ endif ()
 if (ORCA_ENABLE_GPU_COMPUTE)
     list(APPEND lisbslic3r_sources
             Compute/OccludedRaysWgsl.hpp
+            Compute/Setup.cpp
+            Compute/Setup.hpp
             Compute/WgpuBackend.cpp
             Compute/WgpuBackend.hpp
         )
@@ -847,7 +849,7 @@ endif ()
 if (ORCA_ENABLE_GPU_COMPUTE)
     include(WgpuNative)
     target_link_libraries(libslic3r PRIVATE WgpuNative::wgpu_native)
-    # Public, for the tests of the backend.
+    # Public, as the application installs the backend at its start.
     target_compile_definitions(libslic3r PUBLIC ORCA_GPU_COMPUTE)
 endif ()
 

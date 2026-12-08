@@ -120,3 +120,18 @@ write are thrown as well. The dispatcher turns each into a log line and a run on
 
 Two failures are out of the backend's reach. A panic inside wgpu-native ends the process. A driver that
 hangs inside a call that has to block, as when a buffer is created, hangs the op with it.
+
+### Turning it on
+
+`setup_gpu_compute_from_environment()`, called at the start of the application, reads:
+
+| Variable | Meaning |
+|---|---|
+| `ORCA_COMPUTE_BACKEND` | `auto` for `Preference::Auto`, `gpu` for `Preference::GpuPreferred`. Unset or `cpu`, no backend is set up. |
+| `ORCA_COMPUTE_DEVICE` | Only a device whose name contains this. |
+| `ORCA_COMPUTE_SOFTWARE_DEVICE` | `1` to take a software device as well. |
+
+It hands the dispatcher a factory, so the device starts with the first op. The log names the device, and at
+level info every op the backend answered, with its rays, the rays left to the CPU and its times. The
+backend is never released: the dispatcher lives to the end of the process, where a graphics driver may
+have taken its own state down already.
