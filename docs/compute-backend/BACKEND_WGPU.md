@@ -6,7 +6,8 @@ behind the CMake option `ORCA_ENABLE_GPU_COMPUTE`. It covers where the backend g
 shows that the CPU path is unchanged, and what the time measurements say and do not say.
 
 The design is in `docs/HLSD/compute.md`. The commits are `0e2b431fa` to `0365e5c1d` on
-`feature/compute-backend`.
+`feature/compute-backend` for the backend, and `1cae11423` to `b6701e9a8` for the Preferences setting and the
+checks on macOS and Windows.
 
 ## Findings
 
@@ -18,6 +19,11 @@ The design is in `docs/HLSD/compute.md`. The commits are `0e2b431fa` to `0365e5c
   the corpus of seven cases on the CPU and with the ray casts on the backend: on Mesa's software driver in
   CI, 72 ops per run, and on the Intel GPU, 160 ops over seven passes. Every slice gave the baseline's G-code,
   and the backend failed at no op.
+- **The same holds for the application on macOS and Windows.** Built with the option on, it sliced the corpus
+  on the CPU and with every ray cast on the backend, and the two G-codes were the same for all seven cases: on
+  the Apple Silicon runner's virtual GPU through Metal, on the Windows runner's software device through
+  Direct3D 12, and on a laptop's Intel Iris Xe under Windows 11, the first current GPU and the first real GPU
+  on Windows.
 - **The CPU path gives what it gave before.** The op's counts hash the same before and after the change in
   all 100 comparisons, and the build with the option off slices the corpus to the baseline's G-code.
 - **On the Intel GPU of 2014 the plate of 64 cubes slices 1.9 times as fast and the three-object project
@@ -40,15 +46,16 @@ The design is in `docs/HLSD/compute.md`. The commits are `0e2b431fa` to `0365e5c
 | The rays of a sample and the test of one ray, as two functions that the CPU op and the backend both call | `src/libslic3r/Compute/OccludedRays.cpp` |
 | A backend says how a query fits it (`Fit`), and is made on first use | `Compute/Backend.hpp`, `Compute/Dispatcher.cpp` |
 | The wgpu backend: single-precision WGSL shader with error bounds, uncertain rays re-tested by the CPU function | `Compute/WgpuBackend.cpp`, `Compute/OccludedRaysWgsl.hpp` |
-| Start-up from the environment (`ORCA_COMPUTE_BACKEND`, `ORCA_COMPUTE_DEVICE`, `ORCA_COMPUTE_SOFTWARE_DEVICE`), a stand-in for the Preferences setting | `Compute/Setup.cpp`, `src/OrcaSlicer.cpp` |
+| The Preferences setting "Compute backend" (CPU only, Auto, GPU preferred; app-config key `compute_backend`), applied at start-up and on change. `ORCA_COMPUTE_BACKEND` takes its place where set, and is all the command line follows; `ORCA_COMPUTE_DEVICE` and `ORCA_COMPUTE_SOFTWARE_DEVICE` pick the device | `Compute/Setup.cpp`, `src/OrcaSlicer.cpp`, `GUI/GUI_App.cpp`, `GUI/Operations/PreferenceOps.cpp` |
 | The CMake option, off by default, and wgpu-native v29.0.1.1 as a pinned download checked by SHA-256, or a directory given with `WGPU_NATIVE_DIR` | `CMakeLists.txt`, `cmake/modules/WgpuNative.cmake` |
 | Unit tests of the dispatcher and of the backend | `tests/libslic3r/test_compute.cpp` |
-| CI: the spike runs the backend against the op on every system; a second bench workflow builds with the option on, runs the backend's tests on a software device and slices the corpus on the CPU and on the backend | `.github/workflows/compute_spike_vulkan.yml`, `compute_bench.yml`, `compute_bench_gpu.yml` |
+| CI: the spike runs the backend against the op on every system; a second bench workflow builds with the option on, runs the backend's tests on a software device and slices the corpus on the CPU and on the backend; a third does the same for the macOS arm64 and Windows x64 applications | `.github/workflows/compute_spike_vulkan.yml`, `compute_bench.yml`, `compute_bench_gpu.yml`, `compute_backend_os.yml` |
+| A script that times the corpus on a Windows machine with a GPU, on the CPU, on Auto and on the GPU in turns, and checks the G-code; a workflow runs it on a runner when it changes | `tools/compute-timing/time_on_windows.ps1`, `.github/workflows/compute_timing_check.yml` |
 
-With the option off, none of the wgpu sources are compiled, nothing is downloaded, and the two lines in
-`OrcaSlicer.cpp` are inside `#ifdef ORCA_GPU_COMPUTE`. With it on and `ORCA_COMPUTE_BACKEND` unset, no backend
-is set up and the CPU runs every op. Unset meaning CPU-only is a placeholder: the default of the setting is
-the owner's decision.
+With the option off, none of the wgpu sources are compiled, nothing is downloaded, the Preferences row does
+not exist, and the lines in `OrcaSlicer.cpp`, `GUI_App.cpp` and `PreferenceOps.cpp` are inside
+`#ifdef ORCA_GPU_COMPUTE`. With it on and the setting never saved, the CPU runs every op. That default is a
+placeholder: the default of the setting is the owner's decision.
 
 ## Where the backend gave the CPU's answer
 
@@ -76,12 +83,37 @@ hosted rows in 13 of its 14 jobs, all green. The macOS 26 job got no runner.
 Two things this table is not:
 
 - **It is not the application on macOS or Windows.** There the backend's source ran inside the spike program.
-  The application with the option on has been built on Linux x86-64 only, and has run on the runners and on
-  the machine with the Intel GPU. The three Visual Studio
-  jobs also link the spike statically against `wgpu_native.lib` with the system libraries that
-  `WgpuNative.cmake` lists, and that program ran, which is the only test of that list.
-- **It is not a current GPU.** One real GPU has run, an Intel one of 2014. The Macs' GPUs are a virtual
-  machine's view of the host's. No AMD or NVIDIA GPU has run, and no GPU on Windows.
+  The three Visual Studio jobs also link the spike statically against `wgpu_native.lib` with the system
+  libraries that `WgpuNative.cmake` lists, and that program ran. The application is the next section.
+- **It is not a current GPU.** The Macs' GPUs are a virtual machine's view of the host's. The one current GPU
+  that has run, an Intel Iris Xe, ran the application only (below). No AMD or NVIDIA GPU has run.
+
+## The application on macOS and Windows
+
+`compute_backend_os.yml` builds the application with the option on for macOS arm64 and Windows x64, with the
+release build's own scripts and compilers (Apple clang, and MSVC for Windows). Each build then runs the
+backend's tests and slices the corpus twice with the command line, once on the CPU and once with every ray
+cast on the backend, and compares the two G-codes. A platform's G-code is not compared with Linux's baseline:
+its compiler and math library give their own.
+
+| Build | Device | Run | Backend tests | Ops on the backend | G-code, backend against CPU |
+|---|---|---|---|---:|---|
+| Windows x64 | WARP, software, Direct3D 12 | [48353595284](https://github.com/llayman12/OrcaSlicer/actions/runs/48353595284) at `0966426bf` | pass | | |
+| Windows x64 | WARP, software, Direct3D 12 | [48386943656](https://github.com/llayman12/OrcaSlicer/actions/runs/48386943656) at `984010009` | pass | 72 | the same for all 7 cases |
+| Windows x64 | WARP, software, Direct3D 12 | [48418241618](https://github.com/llayman12/OrcaSlicer/actions/runs/48418241618) at `b6701e9a8`, tests and slices in one job | pass, 25 cases | 72 | the same for all 7 cases |
+| macOS arm64 | the runner's virtual GPU, Metal | [48386943656](https://github.com/llayman12/OrcaSlicer/actions/runs/48386943656) at `984010009` | no runner in five tries | 72 | the same for all 7 cases |
+| macOS arm64 | the runner's virtual GPU, Metal | [48418241618](https://github.com/llayman12/OrcaSlicer/actions/runs/48418241618) at `b6701e9a8`, tests and slices in one job | pass, 25 cases | 72 | the same for all 7 cases |
+| Windows 11 x64, laptop | Intel Iris Xe, driver 32.0.101.7088, Direct3D 12 | the portable build of 48386943656, by hand | | 72 per mode | the same for all 7 cases, on Auto and on the GPU |
+
+- **Both builds compile the GUI with the setting.** The Linux builds' unit tests pass with the new row, the
+  preferences table's test among them (runs 48353395274 and 48353403697 at `2f1119055`).
+- **The command line on macOS and Windows reports no stages.** The slicer writes its status to `--pipe` on
+  Linux only, so the corpus runner records only the wall time of each slice there.
+- **Hosted macOS arm64 runners were scarce.** A job that gets no runner in 15 minutes is cancelled. The
+  builds needed one or two reruns, and the backend tests, in a job of their own then, got none in five; in
+  the same job as the slices they ran on its second try.
+- **The laptop is the first real GPU on Windows.** On Auto it left the two Gyroid boxes, 12 triangles each, to
+  the CPU and put the other five cases' ray casts on the GPU, as its rule says. Its times are under Time.
 
 ## The CPU path
 
@@ -151,15 +183,16 @@ spread, and nothing else measured can:
 
 ## Tests
 
-`tests/libslic3r/test_compute.cpp` has 23 test cases, 8 of them of the wgpu backend, compiled only with the
-option on. The backend's tests compare its counts with the CPU op's for a field of boxes, with batches small
+`tests/libslic3r/test_compute.cpp` has 25 test cases, 10 of them compiled only with the option on: the wgpu
+backend's and the setting's. The backend's tests compare its counts with the CPU op's for a field of boxes, with batches small
 enough that one op takes many runs of the shader, with samples it cannot send to the device (far from the
 mesh, a zero normal, a NaN position), and from several threads at once. They check that it leaves a query
 with negative volumes and a mesh beyond ±1e6 to the CPU, that a device given no time to answer is given up on
 and the CPU answers, and that no backend is made of a device the machine does not have.
 
-- CI runs them on Mesa's software driver in the build with the option on, where a missing device fails the
-  job instead of skipping the tests.
+- CI runs them in the builds with the option on: on Mesa's software driver for Linux, on WARP for Windows and
+  on the runner's virtual GPU through Metal for macOS. There a missing device fails the job instead of
+  skipping the tests.
 - On the machine with the Intel GPU they pass on the GPU and on the software driver, 25 times in a row on
   each in random order.
 - **A fault planted in the backend is caught in six of seven cases.** Each of seven one-line faults was
@@ -333,10 +366,9 @@ first in place of stage A.
 
 ## What has not run
 
-- The application with the option on, on macOS and on Windows.
-- A whole slice on any GPU but the Intel one of 2014.
-- An AMD or NVIDIA GPU, a current GPU of any make outside a virtual machine, and any GPU on Windows.
-- The Preferences setting. The environment variables stand in for it.
+- An AMD or NVIDIA GPU, and a discrete GPU of any make.
+- The Preferences row in a running application. It is built and its table is tested; nobody has opened it,
+  changed it and sliced.
 
 ## Open, and whose decision
 
