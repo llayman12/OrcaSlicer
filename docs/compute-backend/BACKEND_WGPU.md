@@ -1,0 +1,312 @@
+# The wgpu backend of the occlusion op
+
+The spikes asked whether a GPU can give the answers of `Compute::count_occluded_rays()`, the seam placer's
+visibility ray cast. This reports the backend built on that: the op on a GPU through wgpu, inside `libslic3r`,
+behind the CMake option `ORCA_ENABLE_GPU_COMPUTE`. It covers where the backend gave the CPU's answer, what
+shows that the CPU path is unchanged, and what the time measurements say and do not say.
+
+The design is in `docs/HLSD/compute.md`. The commits are `0e2b431fa` to `0365e5c1d` on
+`feature/compute-backend`.
+
+## Findings
+
+- **The backend gave the CPU's count for every sample on every system it ran on.** That is 14 builds on
+  hosted runners (Linux x86-64 and arm64, macOS on Intel and Apple Silicon, Windows x64 and arm64) and one
+  Linux machine with an Intel GPU, five meshes each, 30,000 samples and 750,000 rays per mesh. It left 120 to
+  123 of the 3.75 million rays to the CPU.
+- **G-code is byte-identical with every ray cast on the backend.** The Linux build with the option on sliced
+  the corpus of seven cases twice, on the CPU and with all 72 ray casts on the backend (wgpu on Vulkan, on
+  Mesa's software driver). Both gave the baseline's G-code for every case, and the backend failed at no op.
+- **The CPU path gives what it gave before.** The op's counts hash the same before and after the change in
+  all 100 comparisons, and the build with the option off slices the corpus to the baseline's G-code.
+- **End-to-end gain on a GPU is not measured.** The application has only been built with the option on
+  Linux, and has only run on hosted runners, which have no GPU. What exists is the op's time on three GPUs,
+  and the op's share of each slice on a runner's CPU.
+- **For four of the seven corpus cases no backend of this op can matter.** The ray cast is 0.1 to 2.3% of
+  those slices. It is about a fifth of the Benchy's, about half of the three-object project's and about three
+  quarters of the plate of 64 cubes'.
+- **The op alone is 1.6 to 2.2 times as fast on a 2014 Intel GPU as on its two CPU cores, and 3 to 6 times
+  as fast on the Apple Silicon runners' virtual GPU as on their three.** On a mesh of 24 triangles the CPU is
+  faster everywhere.
+- **The rule that says when the backend is faster is wrong on one of the four GPUs.** On the Intel Mac
+  runner's virtual GPU it called itself faster for all four real meshes and was slower for two.
+
+## What was built
+
+| Part | Where |
+|---|---|
+| The rays of a sample and the test of one ray, as two functions that the CPU op and the backend both call | `src/libslic3r/Compute/OccludedRays.cpp` |
+| A backend says how a query fits it (`Fit`), and is made on first use | `Compute/Backend.hpp`, `Compute/Dispatcher.cpp` |
+| The wgpu backend: single-precision WGSL shader with error bounds, uncertain rays re-tested by the CPU function | `Compute/WgpuBackend.cpp`, `Compute/OccludedRaysWgsl.hpp` |
+| Start-up from the environment (`ORCA_COMPUTE_BACKEND`, `ORCA_COMPUTE_DEVICE`, `ORCA_COMPUTE_SOFTWARE_DEVICE`), a stand-in for the Preferences setting | `Compute/Setup.cpp`, `src/OrcaSlicer.cpp` |
+| The CMake option, off by default, and wgpu-native v29.0.1.1 as a pinned download checked by SHA-256, or a directory given with `WGPU_NATIVE_DIR` | `CMakeLists.txt`, `cmake/modules/WgpuNative.cmake` |
+| Unit tests of the dispatcher and of the backend | `tests/libslic3r/test_compute.cpp` |
+| CI: the spike runs the backend against the op on every system; a second bench workflow builds with the option on, runs the backend's tests on a software device and slices the corpus on the CPU and on the backend | `.github/workflows/compute_spike_vulkan.yml`, `compute_bench.yml`, `compute_bench_gpu.yml` |
+
+With the option off, none of the wgpu sources are compiled, nothing is downloaded, and the two lines in
+`OrcaSlicer.cpp` are inside `#ifdef ORCA_GPU_COMPUTE`. With it on and `ORCA_COMPUTE_BACKEND` unset, no backend
+is set up and the CPU runs every op. Unset meaning CPU-only is a placeholder: the default of the setting is
+the owner's decision.
+
+## Where the backend gave the CPU's answer
+
+Run [48175486170](https://github.com/llayman12/OrcaSlicer/actions/runs/48175486170) at `403d44df7`, 14 jobs,
+all green, and one run on the machine with the Intel GPU. The spike program compiles `WgpuBackend.cpp` and
+`OccludedRays.cpp` from `libslic3r` as they are, runs the backend twice per mesh and compares every sample's
+count with the CPU op's. "Left" is the number of the 3.75 million rays the backend handed to the CPU code.
+
+| System | Device | CPU code built by | Counts that differ | Left |
+|---|---|---|---:|---:|
+| Linux x86-64 | Mesa `llvmpipe`, software, Vulkan | GCC 13, Clang 18 | 0 | 122 |
+| Linux x86-64 | SwiftShader, software, Vulkan | GCC 13 | 0 | 121 |
+| Linux arm64 | Mesa `llvmpipe`, software, Vulkan | GCC 13 and Clang 18, five builds | 0 | 120 to 122 |
+| macOS 15, Intel | the runner's virtual GPU, Metal | Apple clang 17 | 0 | 123 |
+| macOS 15, Apple Silicon | the runner's virtual GPU, Metal | Apple clang 17 | 0 | 123 |
+| macOS 26, Apple Silicon | the runner's virtual GPU, Metal | Apple clang 21 | 0 | 123 |
+| Windows Server 2025, x64 | WARP, software, Direct3D 12 | GCC 16, clang-cl 22, cl 19.52 | 0 | 121 |
+| Windows 11, arm64 | WARP, software, Direct3D 12 | clang-cl 22 | 0 | 121 |
+| Linux x86-64 | Intel HD Graphics 5300, Mesa `hasvk`, Vulkan | GCC 15 | 0 | 123 |
+
+The two commits after `403d44df7` only add log lines. Run
+[48190330397](https://github.com/llayman12/OrcaSlicer/actions/runs/48190330397) at `0365e5c1d` repeated the
+hosted rows in 13 of its 14 jobs, all green. The macOS 26 job got no runner.
+
+Two things this table is not:
+
+- **It is not the application on macOS or Windows.** There the backend's source ran inside the spike program.
+  The application with the option on has been built and run on Linux x86-64 only. The three Visual Studio
+  jobs also link the spike statically against `wgpu_native.lib` with the system libraries that
+  `WgpuNative.cmake` lists, and that program ran, which is the only test of that list.
+- **It is not a current GPU.** One real GPU has run, an Intel one of 2014. The Macs' GPUs are a virtual
+  machine's view of the host's. No AMD or NVIDIA GPU has run, and no GPU on Windows.
+
+## The CPU path
+
+Handoff §10: "Never change slicing output on the CPU path." The change moved the op's ray set-up and ray
+test into two functions, `occluded_rays_of_sample()` and `mesh_occludes_ray()`, marked `BOOST_NOINLINE` so
+that the CPU op and the backend run the same machine code for them. Three checks:
+
+- **The op's counts.** The spike hashes the counts the CPU op gives for each mesh. Run
+  [48174161856](https://github.com/llayman12/OrcaSlicer/actions/runs/48174161856) and an earlier one at
+  `eedbb93f9`, before the change, against run 48175486170 after it: the hash is the same in all 100
+  comparisons, every mesh in every result file of the 14 builds. The x86-64 builds and the arm64 builds
+  without contraction share one set of hashes; arm64 Clang and arm64 GCC each have their own for three of the
+  five meshes, as before the change (`SPIKE_ARM64.md`).
+- **G-code, option off.** Runs [48175486438](https://github.com/llayman12/OrcaSlicer/actions/runs/48175486438)
+  and [48186234948](https://github.com/llayman12/OrcaSlicer/actions/runs/48186234948): "G-code is the same for
+  all 7 compared slices" against `tools/compute-bench/baseline.tsv`, and the unit tests pass.
+- **G-code, option on, backend not set up.** Runs
+  [48175486676](https://github.com/llayman12/OrcaSlicer/actions/runs/48175486676) and
+  [48186235118](https://github.com/llayman12/OrcaSlicer/actions/runs/48186235118): the same.
+
+### CPU time against the baseline
+
+Handoff §3.4 asks that CPU-only slicing stays within ±2% of the baseline. The figures are the seconds of CPU
+`perf` sampled over one slice, against the second baseline run of `PROFILE.md`. The two baseline runs differ
+from each other by up to 1.2%.
+
+| Case | Baseline | Option on, `403d44df7` | | Option on, `99622cadf` | |
+|---|---:|---:|---:|---:|---:|
+| `benchy` | 5.41 | 5.42 | +0.2% | 5.41 | 0.0% |
+| `bunny_tree_support` | 32.01 | 32.01 | 0.0% | 32.06 | +0.2% |
+| `blob_2m_triangles` | 15.57 | 15.43 | -0.9% | 15.44 | -0.8% |
+| `box_gyroid` | 6.77 | 6.84 | +1.0% | 6.80 | +0.4% |
+| `box_gyroid_optimized` | 13.67 | 13.62 | -0.4% | 13.59 | -0.6% |
+| `plate_64_cubes` | 129.58 | 130.72 | +0.9% | 132.12 | +2.0% |
+| `orcasliced_3_filaments` | 29.24 | 29.37 | +0.4% | 29.75 | +1.7% |
+
+Every case is within 2%, and one is at the limit in one run. The two cases that moved most are the two where
+the ray cast is the largest share. The only change between the two commits is one log line per op, so the
+difference between the two columns is the runner's, and it is as large as the difference from the baseline.
+The builds with the option off landed on a slower kind of runner both times, 18 to 46% above the baseline on
+every case, and say nothing here.
+
+Split by `perf`'s share for the ray cast, for the two cases where it is large:
+
+| Case | | Baseline | `403d44df7` | | `99622cadf` | |
+|---|---|---:|---:|---:|---:|---:|
+| `plate_64_cubes` | ray cast | 103.7 | 104.4 | +0.8% | 105.8 | +2.0% |
+| | the rest | 25.9 | 26.3 | +1.4% | 26.4 | +1.7% |
+| `orcasliced_3_filaments` | ray cast | 15.2 | 15.3 | +0.7% | 15.7 | +3.4% |
+| | the rest | 14.1 | 14.1 | +0.2% | 14.1 | 0.0% |
+
+**Whether the two functions cost the ray cast about 1% is not settled.** Its seconds are above the baseline's
+in all four figures, and so is the rest in three of them. Two runs cannot tell such a cost from the runner's
+spread, and nothing else measured can:
+
+- A third run, [48190330592](https://github.com/llayman12/OrcaSlicer/actions/runs/48190330592) at
+  `0365e5c1d`, landed on a kind of runner where every case took 7 to 12% more CPU time than the baseline, the
+  ray cast and the rest alike.
+- On the machine with the Intel GPU the spike built before and after the change ran the op in turns, 12
+  rounds. One binary's time for one mesh ranged over a factor of four, and the fastest run and the median
+  disagree on which build is faster.
+- Instruction counts would settle it. `perf` is closed to users on that machine, and the bench does not
+  record them, for the baseline either.
+
+## Tests
+
+`tests/libslic3r/test_compute.cpp` has 23 test cases, 8 of them of the wgpu backend, compiled only with the
+option on. The backend's tests compare its counts with the CPU op's for a field of boxes, with batches small
+enough that one op takes many runs of the shader, with samples it cannot send to the device (far from the
+mesh, a zero normal, a NaN position), and from several threads at once. They check that it leaves a query
+with negative volumes and a mesh beyond ±1e6 to the CPU, that a device given no time to answer is given up on
+and the CPU answers, and that no backend is made of a device the machine does not have.
+
+- CI runs them on Mesa's software driver in the build with the option on, where a missing device fails the
+  job instead of skipping the tests.
+- On the machine with the Intel GPU they pass on the GPU and on the software driver, 25 times in a row on
+  each in random order.
+- **A fault planted in the backend is caught in six of seven cases.** Each of seven one-line faults was
+  compiled in and the tests run: dropping the uncertain rays, packing the wrong samples into a batch, not
+  counting occluded rays, writing counts to the wrong sample, accepting negative volumes, accepting a far
+  mesh, and sending unusable rays to the device as they are. The last one passes, on both drivers: the
+  shader's own bounds turn a NaN ray into "uncertain". The guard stays, as the answer must not rest on how a
+  shader compiler treats NaN.
+
+Not tested: the timeout against a driver that really hangs, a device lost in the middle of an op, and a
+device out of memory. The timeout is tested with a limit of zero seconds only.
+
+## Time
+
+### The op alone
+
+Seconds for one object's 750,000 rays: the CPU op with all the machine's cores, and the backend's second
+run, with packing the rays, the upload, the cast, the read-back and the CPU's re-test of the uncertain rays.
+One run each, on shared machines for all but the first row.
+
+| Machine | | `blob:16000` | `frog_legs` | `extruder_idler` | `blob:200000` | 24 triangles |
+|---|---|---:|---:|---:|---:|---:|
+| Intel HD Graphics 5300, 2 cores | CPU | 0.576 | 0.732 | 1.548 | 1.731 | 0.042 |
+| | backend | 0.342 | 0.454 | 0.694 | 0.830 | 0.059 |
+| macOS 15, Apple Silicon runner, virtual GPU, 3 cores | CPU | 0.198 | 0.262 | 0.494 | 0.359 | 0.019 |
+| | backend | 0.056 | 0.087 | 0.084 | 0.124 | 0.046 |
+| macOS 26, Apple Silicon runner, virtual GPU, 3 cores | CPU | 0.266 | 0.223 | 0.510 | 0.291 | 0.011 |
+| | backend | 0.050 | 0.069 | 0.083 | 0.076 | 0.035 |
+| macOS 15, Intel runner, virtual GPU, 4 cores | CPU | 0.220 | 0.404 | 0.643 | 0.499 | 0.017 |
+| | backend | 0.287 | 0.327 | 0.374 | 0.596 | 0.242 |
+| Linux x86-64 runner, `llvmpipe`, 4 cores | CPU | 0.178 | 0.281 | 0.438 | 0.287 | 0.014 |
+| | backend | 0.256 | 0.356 | 0.598 | 0.500 | 0.032 |
+
+- On the Intel GPU the backend is 1.6 to 2.2 times as fast as the CPU for the four real meshes, on the Apple
+  Silicon runners 2.9 to 6.1 times.
+- For 24 triangles the CPU is faster on every machine. The backend says so itself: it answers
+  `Fit::Supported` below 1,000 triangles or 100,000 rays, and `Preference::Auto` then leaves the query to the
+  CPU.
+- On the Intel Mac runner it answered `Fit::Faster` for the four real meshes and was slower for two of them.
+  Its two thresholds were set on the Intel GPU's figures. A rule that holds across devices has to measure the
+  device, or be told.
+- A software device is never faster: `llvmpipe` takes 1.3 to 2.3 times the CPU's time, SwiftShader about 14
+  times, WARP 5 to 40 times. The backend takes no software device unless told to, and answers
+  `Fit::Supported` on one.
+
+### The op inside a slice
+
+The dispatcher logs each op's time, and the bench adds them up per slice. The table is the build with the
+option on, slicing on the CPU, on a 4-vCPU runner. The seam placer handles up to four objects at once, so
+where a slice has several ops their times overlap, and the last column is an estimate: the longest op for the
+three objects, a quarter of the sum for the 64.
+
+| Case | Slice, s | Ops | Op time, summed, s | Each op, s | Share of the slice, about |
+|---|---:|---:|---:|---|---:|
+| `benchy` | 1.97 | 1 | 0.433 | | 22% |
+| `bunny_tree_support` | 10.62 | 1 | 0.244 | | 2.3% |
+| `blob_2m_triangles` | 6.75 | 1 | 0.149 | | 2.2% |
+| `box_gyroid` | 3.47 | 1 | 0.004 | | 0.1% |
+| `box_gyroid_optimized` | 5.08 | 1 | 0.004 | | 0.1% |
+| `plate_64_cubes` | 36.87 | 64 | 107.6 | 1.65 to 1.73 | 73% |
+| `orcasliced_3_filaments` | 8.69 | 3 | 8.96 | 0.99, 3.97, 4.00 | 46% |
+
+Run [48186235118](https://github.com/llayman12/OrcaSlicer/actions/runs/48186235118), first slice of each
+case. In the build with the option off, on a slower runner, the Benchy's share was 20%.
+
+What follows from the shares, whatever the device:
+
+- **Four cases cannot gain.** With the ray cast at 0.1 to 2.3% of the slice, an op that took no time at all
+  would make these slices 1.00 to 1.02 times as fast.
+- **The Benchy can gain little.** With 20 to 22% of the slice in the op, an op that took no time gives 1.25
+  to 1.28 times. To reach 1.2 times the op has to be four to six times as fast as the runner's four cores, with
+  the device's start-up counted.
+- **The three-object project and the plate of cubes can gain.** An op that took no time gives about 1.8 and
+  about 3.7 times.
+- **The plate has a cheaper fix.** Its 64 objects are one mesh, and the visibility is computed 64 times.
+  Sharing it between identical objects is a CPU-only change that removes 63 of the 64 ops on every machine
+  (`PROFILE.md`). With it the plate's share falls to that of a single object.
+
+These are shares on one runner's CPU. They are not measurements of a slice with a GPU. Inside the application
+the ops of several objects run at once and take a core each rather than four, and on a GPU they would queue
+on one device while the CPU cores do the objects' serial steps, so the op-level ratios above do not carry
+over directly in either direction.
+
+### Start-up
+
+The backend is made on the first op of a process, and the op's logged time starts after that. Each slice
+of the bench is a process of its own.
+
+| Run | First slice with the backend: G-code stage, backend against CPU | Making the backend, first slice | Later slices |
+|---|---|---:|---:|
+| 48175486676 | 6.45 s against 0.70 s | not timed | not timed |
+| 48186235118 | 7.47 s against 0.71 s | not timed | not timed |
+| 48190330592 | 1.39 s against 0.79 s | 0.33 s | 0.05 s |
+
+In two of three runs the first use of the backend on the machine cost about 6 seconds that are not in the
+op, whose own time was 0.7 s. The time of making the backend was only logged from the third run on, where
+the 6 seconds did not occur, so where they went is not measured. Loading the Vulkan driver from disk for the
+first time is the likely place: Mesa's software driver brings LLVM with it, and the job had installed it just
+before. In the spike on the machine with the Intel GPU making the backend took 0.04 s, but there the program
+had loaded the driver itself beforehand.
+
+This matters for the default of the setting. A first slice after start-up that waits seconds for a driver is
+a regression against the CPU for a Benchy, whatever the op gains.
+
+### A slice on a software device
+
+The same run sliced the corpus with every op on the backend, on `llvmpipe`, to compare the G-code. Its times
+show what a software device costs, and why the backend takes none by default: the plate took 45.7 s against
+36.9 s on the CPU and the three-object project 10.7 s against 8.7 s. The other cases, with one op each, took
+0.1 to 0.2 s longer, apart from the first slice.
+
+## The handoff's 1.2 times rule
+
+Handoff §9: "If stage A gives <1.2× end-to-end gain on any model, record that honestly and move on to the
+next ranked stage. Don't polish it." The op here is the seam placer's ray cast, which the profile ranked
+first in place of stage A.
+
+- The end-to-end gain is not measured on any GPU.
+- From the shares, it is below 1.2 times on four of the seven cases on any device, and very likely on the
+  Benchy on the two kinds of GPU measured. It can be above 1.2 times on the three-object project and on the
+  plate of cubes.
+- So the rule's condition holds as written: there are models with less than 1.2 times. The backend is not
+  polished further here. The threshold rule, the start-up time and the 60-second timeout are left as they
+  are and listed below.
+
+## Limits
+
+- **A panic inside wgpu-native ends the process.** The backend catches what wgpu reports as an error. A Rust
+  panic in the library aborts, and no fallback runs. No run has shown one.
+- **A driver that hangs inside a blocking call hangs the op.** The timeout covers a device that does not
+  answer a poll. It cannot interrupt a call that does not return.
+- **Queries with negative volumes and meshes beyond ±1e6 go to the CPU.**
+- **The first build with the option on is a full rebuild.** `ORCA_GPU_COMPUTE` is a public definition of
+  `libslic3r`, so it changes the precompiled header. In CI that build took about 50 minutes and the next
+  about 10.
+- **wgpu-native is downloaded at configure time**, which a build without network access cannot do; it needs
+  `WGPU_NATIVE_DIR`. The handoff's deps/ integration is not done.
+
+## What has not run
+
+- The application with the option on, on macOS and on Windows.
+- A whole slice on any GPU. The Linux AppImage needs the GUI's libraries to start, GTK 3 and WebKitGTK among
+  them, even for a command-line slice, and the machine with the Intel GPU is a headless server without them.
+- An AMD or NVIDIA GPU, a current GPU of any make outside a virtual machine, and any GPU on Windows.
+- The Preferences setting. The environment variables stand in for it.
+
+## Open, and whose decision
+
+- **How to time whole slices on a GPU**: install the GUI's runtime libraries on the machine with the Intel
+  GPU, or use a machine with a current GPU. The owner's.
+- **The default of the setting**: Auto or CPU only. The owner's. Auto rests on the threshold rule above,
+  which was wrong on one of four GPUs.
+- **Sharing seam visibility between identical objects on the CPU**: outside the compute layer, and it changes
+  nothing in the G-code if nothing object-specific feeds the ray cast, which is not yet confirmed in the code.
+- **The next stage.** The profile's second is the Gyroid field, which cannot be byte-identical and needs the
+  tolerance decision of handoff §11.

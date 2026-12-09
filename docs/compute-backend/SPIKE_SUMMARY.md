@@ -1,7 +1,8 @@
 # The occlusion spike: where it has run
 
 One page over the spike reports. The spike asks whether a GPU can give the answers of
-`Compute::count_occluded_rays()`, the seam placer's visibility ray cast, ray for ray.
+`Compute::count_occluded_rays()`, the seam placer's visibility ray cast, ray for ray. The backend that was
+built on its answer, where that has run and what it costs, is in `BACKEND_WGPU.md`.
 
 ## The answer so far
 
