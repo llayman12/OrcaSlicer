@@ -1,0 +1,199 @@
+name: Compute backend (macOS and Windows)
+
+# Development workflow of the compute-backend fork branch; not meant for upstream.
+#
+# Builds OrcaSlicer with ORCA_ENABLE_GPU_COMPUTE=ON for macOS and for Windows and runs the tests of the compute
+# ops on the device the runner has: Metal on the GPU of the macOS runner, Direct3D 12 on the software device of
+# the Windows runner. On macOS it also slices the corpus on the CPU and with the ops on the backend, and fails
+# when the two G-codes differ. compute_bench_gpu.yml does all of that for Linux.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feature/compute-backend
+    # A run builds two applications, so only what the backend is made of starts one.
+    paths:
+      - 'src/libslic3r/Compute/**'
+      - 'src/libslic3r/CMakeLists.txt'
+      - 'cmake/modules/WgpuNative.cmake'
+      - '.github/workflows/compute_backend_os.yml'
+
+concurrency:
+  group: compute-backend-os-${{ github.ref }}
+  # A finished build saves the caches the next run restores, so pushes queue.
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build_macos:
+    name: Build macOS arm64
+    # actions: write lets the build drop its older compiler cache entries.
+    permissions:
+      actions: write
+      contents: read
+    uses: ./.github/workflows/build_check_cache.yml
+    with:
+      os: macos-15
+      arch: arm64
+      extra-build-args: -DORCA_ENABLE_GPU_COMPUTE=ON
+    secrets: inherit
+
+  build_windows:
+    name: Build Windows x64
+    permissions:
+      actions: write
+      contents: read
+    uses: ./.github/workflows/build_check_cache.yml
+    with:
+      os: windows-latest
+      arch: x64
+      compiler: clang
+      extra-build-args: -DORCA_ENABLE_GPU_COMPUTE=ON
+    secrets: inherit
+
+  # One job for each build: a build may fail, or wait for a runner that does not come, and the other is still tested.
+  backend_tests_macos:
+    name: Backend tests (macOS arm64)
+    needs: build_macos
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      TEST_ARTIFACT: ${{ github.sha }}-tests-macos-arm64
+    steps: &backend_test_steps
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          lfs: 'false'
+          sparse-checkout: |
+            .github
+            tests
+      - name: Restore Test Artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.TEST_ARTIFACT }}
+      - name: Run the compute tests
+        shell: bash
+        env:
+          # A runner without a device fails the tests of the backend, which a machine without one skips.
+          ORCA_COMPUTE_TEST_REQUIRE_DEVICE: 1
+          # The Windows runner has a software device only, and the application's setting takes none unless told to.
+          ORCA_COMPUTE_SOFTWARE_DEVICE: 1
+        run: |
+          set -euo pipefail
+          tar -xf build_tests.tar
+          tests=$(find . -type f \( -name libslic3r_tests -o -name libslic3r_tests.exe \) | head -n 1)
+          [ -n "$tests" ] || { echo "no libslic3r_tests in the test artifact" >&2; exit 1; }
+          "$tests" "[Compute]" --warn NoAssertions --order rand 2>&1 | tee compute_tests.log
+          {
+            echo "## The compute tests, $RUNNER_OS"
+            echo '```'
+            grep -m 1 'Compute: the backend is' compute_tests.log | sed 's/^.*Compute: //' || echo 'no backend was made'
+            tail -n 2 compute_tests.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  backend_tests_windows:
+    name: Backend tests (Windows x64)
+    needs: build_windows
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      TEST_ARTIFACT: ${{ github.sha }}-tests-windows-x64
+    steps: *backend_test_steps
+
+  # The G-code of a platform is its own: compilers and math libraries differ, so the baseline of Linux does not
+  # hold here. What has to hold is that the backend changes nothing, on the same build.
+  slices_macos:
+    name: Slice the corpus on the CPU and on the backend (macOS arm64)
+    needs: build_macos
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          lfs: 'false'
+          sparse-checkout: |
+            /tools/compute-bench/
+            /scripts/gcode_fingerprint.py
+            /resources/handy_models/
+          sparse-checkout-cone-mode: false
+      - name: Download the app bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: OrcaSlicer_Mac_bundle_arm64_${{ github.sha }}
+          path: ${{ runner.temp }}/bundle
+      - name: Unpack the app bundle
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/bundle"
+          tar -xzf OrcaSlicer_Mac_bundle_arm64_*.tar.gz
+          bin="$PWD/OrcaSlicer/OrcaSlicer.app/Contents/MacOS/OrcaSlicer"
+          [ -x "$bin" ] || { echo "no OrcaSlicer binary in the app bundle" >&2; exit 1; }
+          echo "ORCA_BIN=$bin" >> "$GITHUB_ENV"
+      - name: Slice the corpus on the CPU
+        env:
+          ORCA_COMPUTE_BACKEND: cpu
+        run: |
+          python3 tools/compute-bench/run_corpus.py --bin "$ORCA_BIN" --out "$RUNNER_TEMP/cpu" --work "$RUNNER_TEMP/cpu-work" --repeat 1
+      - name: Slice the corpus with the ops on the backend
+        env:
+          ORCA_COMPUTE_BACKEND: gpu
+          ORCA_COMPUTE_SOFTWARE_DEVICE: 1
+        run: |
+          python3 tools/compute-bench/run_corpus.py --bin "$ORCA_BIN" --out "$RUNNER_TEMP/gpu" --work "$RUNNER_TEMP/gpu-work" --repeat 1
+      - name: Publish the times
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo '## On the CPU'
+            cat "$RUNNER_TEMP/cpu/summary.md"
+            echo '## With the ops on the backend'
+            cat "$RUNNER_TEMP/gpu/summary.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+      # A comparison of two CPU runs would pass as well, so the ops have to have run on the backend.
+      - name: Count the ops that ran on the backend
+        run: |
+          set -euo pipefail
+          {
+            echo '## Compute ops on the backend'
+            echo '```'
+            grep -h -m 1 'Compute: the backend is' "$RUNNER_TEMP"/gpu/logs/*.run0.log | sed 's/^.*Compute: //; s/, made in .*//' | sort -u || true
+            for log in "$RUNNER_TEMP"/gpu/logs/*.run0.log; do
+              awk -v name="$(basename "$log" .run0.log)" '/Compute: count_occluded_rays on wgpu.* rays in / { n++; s += $(NF-1) }
+                /Compute: count_occluded_rays on the CPU.* rays in / { c++ }
+                END { printf "%-26s %3d ops on the backend, %8.3f s, %3d ops on the CPU\n", name, n, s, c }' "$log"
+            done
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          total=$(cat "$RUNNER_TEMP"/gpu/logs/*.run0.log | grep -c 'Compute: count_occluded_rays on wgpu' || true)
+          [ "$total" -gt 0 ] || { echo "no op ran on the backend" >&2; exit 1; }
+      - name: Compare the G-code of the two
+        run: |
+          set -euo pipefail
+          python3 scripts/gcode_fingerprint.py fingerprint "$RUNNER_TEMP/cpu/gcode" -o "$RUNNER_TEMP/cpu.tsv"
+          python3 scripts/gcode_fingerprint.py fingerprint "$RUNNER_TEMP/gpu/gcode" -o "$RUNNER_TEMP/gpu.tsv"
+          status=0
+          python3 scripts/gcode_fingerprint.py compare "$RUNNER_TEMP/cpu.tsv" "$RUNNER_TEMP/gpu.tsv" > "$RUNNER_TEMP/compare.txt" 2>&1 || status=$?
+          {
+            echo '## G-code on the backend against G-code on the CPU'
+            echo '```'
+            cat "$RUNNER_TEMP/compare.txt"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: compute-backend-macos-arm64
+          path: |
+            ${{ runner.temp }}/cpu/summary.json
+            ${{ runner.temp }}/gpu/summary.json
+            ${{ runner.temp }}/cpu/logs
+            ${{ runner.temp }}/gpu/logs
+            ${{ runner.temp }}/*.tsv
+          retention-days: 5
+          if-no-files-found: warn
