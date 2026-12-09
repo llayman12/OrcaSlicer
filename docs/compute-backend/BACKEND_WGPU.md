@@ -92,12 +92,15 @@ that the CPU op and the backend run the same machine code for them. Three checks
   comparisons, every mesh in every result file of the 14 builds. The x86-64 builds and the arm64 builds
   without contraction share one set of hashes; arm64 Clang and arm64 GCC each have their own for three of the
   five meshes, as before the change (`SPIKE_ARM64.md`).
-- **G-code, option off.** Runs [48175486438](https://github.com/llayman12/OrcaSlicer/actions/runs/48175486438)
-  and [48186234948](https://github.com/llayman12/OrcaSlicer/actions/runs/48186234948): "G-code is the same for
+- **G-code, option off.** Runs [48175486438](https://github.com/llayman12/OrcaSlicer/actions/runs/48175486438),
+  [48186234948](https://github.com/llayman12/OrcaSlicer/actions/runs/48186234948) and
+  [48190330555](https://github.com/llayman12/OrcaSlicer/actions/runs/48190330555): "G-code is the same for
   all 7 compared slices" against `tools/compute-bench/baseline.tsv`, and the unit tests pass.
 - **G-code, option on, backend not set up.** Runs
-  [48175486676](https://github.com/llayman12/OrcaSlicer/actions/runs/48175486676) and
-  [48186235118](https://github.com/llayman12/OrcaSlicer/actions/runs/48186235118): the same.
+  [48175486676](https://github.com/llayman12/OrcaSlicer/actions/runs/48175486676),
+  [48186235118](https://github.com/llayman12/OrcaSlicer/actions/runs/48186235118) and
+  [48190330592](https://github.com/llayman12/OrcaSlicer/actions/runs/48190330592): the same. Each of these
+  runs also sliced the corpus with every op on the backend and got the baseline's G-code again.
 
 ### CPU time against the baseline
 
@@ -118,8 +121,8 @@ from each other by up to 1.2%.
 Every case is within 2%, and one is at the limit in one run. The two cases that moved most are the two where
 the ray cast is the largest share. The only change between the two commits is one log line per op, so the
 difference between the two columns is the runner's, and it is as large as the difference from the baseline.
-The builds with the option off landed on a slower kind of runner both times, 18 to 46% above the baseline on
-every case, and say nothing here.
+The builds with the option off landed on a slower kind of runner all three times, 18 to 47% above the
+baseline on every case, and say nothing here.
 
 Split by `perf`'s share for the ray cast, for the two cases where it is large:
 
@@ -195,7 +198,7 @@ One run each, on shared machines for all but the first row.
 - On the Intel Mac runner it answered `Fit::Faster` for the four real meshes and was slower for two of them.
   Its two thresholds were set on the Intel GPU's figures. A rule that holds across devices has to measure the
   device, or be told.
-- A software device is never faster: `llvmpipe` takes 1.3 to 2.3 times the CPU's time, SwiftShader about 14
+- A software device is never faster: `llvmpipe` takes 1.3 to 3 times the CPU's time, SwiftShader 14 to 16
   times, WARP 5 to 40 times. The backend takes no software device unless told to, and answers
   `Fit::Supported` on one.
 
@@ -260,7 +263,7 @@ a regression against the CPU for a Benchy, whatever the op gains.
 
 ### A slice on a software device
 
-The same run sliced the corpus with every op on the backend, on `llvmpipe`, to compare the G-code. Its times
+Run 48186235118 also sliced the corpus with every op on the backend, on `llvmpipe`, to compare the G-code. Its times
 show what a software device costs, and why the backend takes none by default: the plate took 45.7 s against
 36.9 s on the CPU and the three-object project 10.7 s against 8.7 s. The other cases, with one op each, took
 0.1 to 0.2 s longer, apart from the first slice.
@@ -296,7 +299,7 @@ first in place of stage A.
 
 - The application with the option on, on macOS and on Windows.
 - A whole slice on any GPU. The Linux AppImage needs the GUI's libraries to start, GTK 3 and WebKitGTK among
-  them, even for a command-line slice, and the machine with the Intel GPU is a headless server without them.
+  them, even for a command-line slice, and the machine with the Intel GPU has no desktop installed.
 - An AMD or NVIDIA GPU, a current GPU of any make outside a virtual machine, and any GPU on Windows.
 - The Preferences setting. The environment variables stand in for it.
 
