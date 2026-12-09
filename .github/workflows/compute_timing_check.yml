@@ -1,0 +1,72 @@
+name: Compute timing script check
+
+# Development workflow of the compute-backend fork branch; not meant for upstream.
+#
+# Runs tools/compute-timing/time_on_windows.ps1 in Windows PowerShell 5.1 on a Windows runner, the way the
+# owner runs it on a machine with a GPU, against the portable build of an earlier run of
+# compute_backend_os.yml. The runner has no GPU, so the GPU mode takes its software device.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Run of "Compute backend (macOS and Windows)" whose portable Windows build to use
+        required: false
+        default: ''
+  push:
+    branches:
+      - feature/compute-backend
+    paths:
+      - 'tools/compute-timing/**'
+      - '.github/workflows/compute_timing_check.yml'
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  check:
+    name: Run the timing script (Windows PowerShell)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      # Built at 0966426bf, whose libslic3r and app are the branch's current ones.
+      BUILD_RUN: ${{ inputs.run_id || '48353595284' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          lfs: 'false'
+          sparse-checkout: |
+            /tools/compute-timing/
+          sparse-checkout-cone-mode: false
+      - name: Download the portable build
+        uses: actions/download-artifact@v8
+        with:
+          pattern: OrcaSlicer_Windows_*_portable
+          path: ${{ runner.temp }}/app
+          run-id: ${{ env.BUILD_RUN }}
+          github-token: ${{ github.token }}
+      - name: Run the script
+        shell: powershell
+        run: |
+          $PSVersionTable.PSVersion
+          .\tools\compute-timing\time_on_windows.ps1 -App "$env:RUNNER_TEMP\app" -Out "$env:RUNNER_TEMP\timing" -Repeat 1 -Ref "${{ github.sha }}" -SoftwareDevice
+      - name: Check the results
+        shell: powershell
+        run: |
+          $results = Get-Content -Raw "$env:RUNNER_TEMP\timing\results.txt"
+          "## results.txt`n``````n$results`n``````" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          $problems = @()
+          if ($results -notmatch 'Backend: the backend is wgpu') { $problems += 'no wgpu backend in the GPU mode' }
+          if ($results -notmatch 'G-code, gpu against cpu:\s+G-code is the same') { $problems += 'the GPU mode G-code is not reported the same' }
+          if ($results -notmatch 'plate_64_cubes\s+\d+\.\d+\s+\d+\.\d+\s+\d+\.\d+') { $problems += 'no times for plate_64_cubes in all three modes' }
+          if ($results -match 'failed or did not repeat') { $problems += 'a case failed' }
+          if ($problems) { $problems | ForEach-Object { Write-Host "::error::$_" }; exit 1 }
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: compute-timing-check
+          path: ${{ runner.temp }}/timing/compute-timing-results.zip
+          retention-days: 5
+          if-no-files-found: warn
