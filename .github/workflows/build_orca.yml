@@ -22,7 +22,7 @@ on:
           type: boolean
           default: false
         extra-build-args:
-          description: More cmake configure arguments for the OrcaSlicer build (Linux only)
+          description: More cmake configure arguments for the OrcaSlicer build
           required: false
           type: string
 
@@ -200,7 +200,7 @@ jobs:
         env:
           ORCA_TESTS_BUILD_ONLY: ${{ inputs.arch == 'arm64' && '1' || '' }}
         run: |
-          ./build_release_macos.sh -s -n -x ${{ !vars.SELF_HOSTED && '-j 3' || '' }} -a ${{ inputs.arch }} -t 10.15 ${{ inputs.arch == 'arm64' && '-T' || '' }}
+          ./build_release_macos.sh -s -n -x ${{ !vars.SELF_HOSTED && '-j 3' || '' }} -a ${{ inputs.arch }} -t 10.15 ${{ inputs.arch == 'arm64' && '-T' || '' }} ${{ inputs.extra-build-args && format('-- {0}', inputs.extra-build-args) || '' }}
 
       - name: Pack unit tests mac
         if: runner.os == 'macOS' && !inputs.macos-combine-only && inputs.arch == 'arm64'
@@ -548,6 +548,8 @@ jobs:
         if: runner.os == 'Windows'
         working-directory: ${{ github.workspace }}
         # --tests builds the unit tests too; the unit_tests_windows_* jobs run them.
+        env:
+          ORCA_SLICER_CMAKE_ARGS: ${{ inputs.extra-build-args }}
         run: |
           # cache-path is the install directory inside the deps build directory.
           $deps = (Split-Path "${{ github.workspace }}/${{ inputs.cache-path }}").Replace('\', '/')

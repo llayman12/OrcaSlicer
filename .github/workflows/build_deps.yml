@@ -27,7 +27,7 @@ on:
         required: false
         type: boolean
       extra-build-args:
-        description: More cmake configure arguments for the OrcaSlicer build (Linux only)
+        description: More cmake configure arguments for the OrcaSlicer build
         required: false
         type: string
 
