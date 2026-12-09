@@ -14,17 +14,19 @@ The design is in `docs/HLSD/compute.md`. The commits are `0e2b431fa` to `0365e5c
   hosted runners (Linux x86-64 and arm64, macOS on Intel and Apple Silicon, Windows x64 and arm64) and one
   Linux machine with an Intel GPU, five meshes each, 30,000 samples and 750,000 rays per mesh. It left 120 to
   123 of the 3.75 million rays to the CPU.
-- **G-code is byte-identical with every ray cast on the backend.** The Linux build with the option on sliced
-  the corpus of seven cases twice, on the CPU and with all 72 ray casts on the backend (wgpu on Vulkan, on
-  Mesa's software driver). Both gave the baseline's G-code for every case, and the backend failed at no op.
+- **G-code is byte-identical with the ray casts on the backend.** The Linux build with the option on sliced
+  the corpus of seven cases on the CPU and with the ray casts on the backend: on Mesa's software driver in
+  CI, 72 ops per run, and on the Intel GPU, 160 ops over seven passes. Every slice gave the baseline's G-code,
+  and the backend failed at no op.
 - **The CPU path gives what it gave before.** The op's counts hash the same before and after the change in
   all 100 comparisons, and the build with the option off slices the corpus to the baseline's G-code.
-- **End-to-end gain on a GPU is not measured.** The application has only been built with the option on
-  Linux, and has only run on hosted runners, which have no GPU. What exists is the op's time on three GPUs,
-  and the op's share of each slice on a runner's CPU.
+- **On the Intel GPU of 2014 the plate of 64 cubes slices 1.9 times as fast and the three-object project
+  1.26 times.** The other five cases are within the machine's noise: the Benchy at 1.13 times, the rest at
+  0.98 to 1.05. That machine has two cores, so its CPU is the weak side of the comparison. No current GPU
+  has run.
 - **For four of the seven corpus cases no backend of this op can matter.** The ray cast is 0.1 to 2.3% of
-  those slices. It is about a fifth of the Benchy's, about half of the three-object project's and about three
-  quarters of the plate of 64 cubes'.
+  those slices on a runner's four cores. It is about a fifth of the Benchy's, about half of the three-object
+  project's and about three quarters of the plate of 64 cubes'.
 - **The op alone is 1.6 to 2.2 times as fast on a 2014 Intel GPU as on its two CPU cores, and 3 to 6 times
   as fast on the Apple Silicon runners' virtual GPU as on their three.** On a mesh of 24 triangles the CPU is
   faster everywhere.
@@ -74,7 +76,8 @@ hosted rows in 13 of its 14 jobs, all green. The macOS 26 job got no runner.
 Two things this table is not:
 
 - **It is not the application on macOS or Windows.** There the backend's source ran inside the spike program.
-  The application with the option on has been built and run on Linux x86-64 only. The three Visual Studio
+  The application with the option on has been built on Linux x86-64 only, and has run on the runners and on
+  the machine with the Intel GPU. The three Visual Studio
   jobs also link the spike statically against `wgpu_native.lib` with the system libraries that
   `WgpuNative.cmake` lists, and that program ran, which is the only test of that list.
 - **It is not a current GPU.** One real GPU has run, an Intel one of 2014. The Macs' GPUs are a virtual
@@ -171,6 +174,40 @@ device out of memory. The timeout is tested with a limit of zero seconds only.
 
 ## Time
 
+### Whole slices on the Intel GPU
+
+The application is the AppImage that CI built at `0365e5c1d` with the option on, extracted on the machine
+with the Intel HD Graphics 5300: two cores, four threads, 4.5 watts. The GUI's libraries, which the binary
+links even for a command-line slice, were unpacked from the distribution's packages into a folder and found
+through `LD_LIBRARY_PATH`; nothing was installed. The corpus was sliced on the CPU and with
+`ORCA_COMPUTE_BACKEND=auto`, in turns, twice for every case and seven times for the Benchy and the
+three-object project. Seconds of wall time, median and range:
+
+| Case | Passes | CPU | Backend on Auto | CPU over backend | Ops on the GPU |
+|---|---:|---:|---:|---:|---:|
+| `benchy` | 7 | 8.6 (5.9 to 11.9) | 7.7 (5.9 to 9.2) | 1.13 | 1 |
+| `bunny_tree_support` | 2 | 53.4 (52.8, 54.0) | 52.0 (50.5, 53.4) | 1.03 | 1 |
+| `blob_2m_triangles` | 2 | 31.2 (30.3, 32.1) | 30.1 (28.5, 31.6) | 1.04 | 1 |
+| `box_gyroid` | 2 | 17.7 (14.9, 20.5) | 18.1 (17.1, 19.2) | 0.98 | 0 |
+| `box_gyroid_optimized` | 2 | 24.7 (24.5, 24.9) | 23.6 (21.9, 25.4) | 1.05 | 0 |
+| `plate_64_cubes` | 2 | 187.3 (182.9, 191.8) | 96.4 (94.3, 98.5) | 1.94 | 64 |
+| `orcasliced_3_filaments` | 7 | 44.2 (41.0 to 46.2) | 35.1 (33.6 to 38.8) | 1.26 | 3 |
+
+- **Every slice gave the baseline's G-code**, on the CPU and with the backend, 48 slices in all. The baseline
+  is the fingerprint of a CI build's slices on a runner, so the CPU path of this build gives the same G-code
+  on a second processor as well.
+- **The backend answered 160 ops and failed at none.** Auto left the two Gyroid boxes, 12 triangles each, to
+  the CPU, as its rule says.
+- **The plate's gain is far outside the noise, the project's is clear, the Benchy's is not.** `box_gyroid`
+  runs the same code both ways and moved between 14.9 and 20.5 s, so a ratio within about 15% of 1 means
+  nothing on this machine. The project's seven pairs gave 1.11 to 1.34, the Benchy's 0.99 to 1.30.
+- **Where the time went on the plate.** Four objects are handled at once. On the CPU each ray cast took a
+  median of 8.2 s, four of them sharing two cores. On the GPU each took 2.9 s, four of them queued on one
+  device, and the G-code stage fell from 180 s to 90 s.
+- **The machine is the least favourable to its CPU.** Two cores of a 4.5-watt processor are slow against any
+  desktop, and its GPU is slow against any current one. The ratio on a machine people slice on can be
+  higher or lower, and is not known.
+
 ### The op alone
 
 Seconds for one object's 750,000 rays: the CPU op with all the machine's cores, and the backend's second
@@ -235,10 +272,8 @@ What follows from the shares, whatever the device:
   Sharing it between identical objects is a CPU-only change that removes 63 of the 64 ops on every machine
   (`PROFILE.md`). With it the plate's share falls to that of a single object.
 
-These are shares on one runner's CPU. They are not measurements of a slice with a GPU. Inside the application
-the ops of several objects run at once and take a core each rather than four, and on a GPU they would queue
-on one device while the CPU cores do the objects' serial steps, so the op-level ratios above do not carry
-over directly in either direction.
+These are shares on one runner's four cores. The slices on the Intel GPU above agree with them in which
+cases gain and which do not.
 
 ### Start-up
 
@@ -255,11 +290,12 @@ In two of three runs the first use of the backend on the machine cost about 6 se
 op, whose own time was 0.7 s. The time of making the backend was only logged from the third run on, where
 the 6 seconds did not occur, so where they went is not measured. Loading the Vulkan driver from disk for the
 first time is the likely place: Mesa's software driver brings LLVM with it, and the job had installed it just
-before. In the spike on the machine with the Intel GPU making the backend took 0.04 s, but there the program
-had loaded the driver itself beforehand.
+before. On the Intel GPU, in the application, making the backend took 0.04 to 0.13 s in each of 24 processes, the
+first one included. Under Auto the backend is made before it is asked whether the query suits it, so the
+Gyroid boxes paid that as well.
 
-This matters for the default of the setting. A first slice after start-up that waits seconds for a driver is
-a regression against the CPU for a Benchy, whatever the op gains.
+This matters for the default of the setting. A first slice that waits seconds for a driver is a regression
+against the CPU for a Benchy, whatever the op gains, and it has been seen on the software driver only.
 
 ### A slice on a software device
 
@@ -274,13 +310,13 @@ Handoff §9: "If stage A gives <1.2× end-to-end gain on any model, record that 
 next ranked stage. Don't polish it." The op here is the seam placer's ray cast, which the profile ranked
 first in place of stage A.
 
-- The end-to-end gain is not measured on any GPU.
-- From the shares, it is below 1.2 times on four of the seven cases on any device, and very likely on the
-  Benchy on the two kinds of GPU measured. It can be above 1.2 times on the three-object project and on the
-  plate of cubes.
-- So the rule's condition holds as written: there are models with less than 1.2 times. The backend is not
-  polished further here. The threshold rule, the start-up time and the 60-second timeout are left as they
-  are and listed below.
+- On the one GPU measured end to end, the gain is 1.94 times on the plate of cubes and 1.26 times on the
+  three-object project, and below 1.2 times on the other five cases.
+- From the shares, four of those five stay below 1.2 times on any device. The Benchy would need an op four
+  to six times as fast as a runner's four cores.
+- The rule can be read two ways. If it asks for 1.2 times on at least one model, this op passes on two. If
+  it asks for 1.2 times on every model, it fails on five. Either way the backend is not polished further
+  here: the threshold rule, the start-up time and the 60-second timeout are left as they are.
 
 ## Limits
 
@@ -298,15 +334,14 @@ first in place of stage A.
 ## What has not run
 
 - The application with the option on, on macOS and on Windows.
-- A whole slice on any GPU. The Linux AppImage needs the GUI's libraries to start, GTK 3 and WebKitGTK among
-  them, even for a command-line slice, and the machine with the Intel GPU has no desktop installed.
+- A whole slice on any GPU but the Intel one of 2014.
 - An AMD or NVIDIA GPU, a current GPU of any make outside a virtual machine, and any GPU on Windows.
 - The Preferences setting. The environment variables stand in for it.
 
 ## Open, and whose decision
 
-- **How to time whole slices on a GPU**: install the GUI's runtime libraries on the machine with the Intel
-  GPU, or use a machine with a current GPU. The owner's.
+- **A machine with a current GPU to time on.** The figures above are from the slowest GPU and the slowest
+  CPU likely to be met. The owner's.
 - **The default of the setting**: Auto or CPU only. The owner's. Auto rests on the threshold rule above,
   which was wrong on one of four GPUs.
 - **Sharing seam visibility between identical objects on the CPU**: outside the compute layer, and it changes
