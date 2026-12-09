@@ -58,7 +58,7 @@ jobs:
           $results = Get-Content -Raw "$env:RUNNER_TEMP\timing\results.txt"
           "## results.txt`n``````n$results`n``````" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
           $problems = @()
-          if ($results -notmatch 'Backend: the backend is wgpu') { $problems += 'no wgpu backend in the GPU mode' }
+          if ($results -notmatch 'Backend: wgpu on ') { $problems += 'no wgpu backend in the GPU mode' }
           foreach ($mode in 'cpu', 'auto', 'gpu') {
             if ($results -notmatch "(?m)^${mode}: the same in all \d+ runs") { $problems += "the $mode G-code is not reported the same in every run" }
           }
