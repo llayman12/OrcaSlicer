@@ -11,11 +11,20 @@ on:
   push:
     branches:
       - feature/compute-backend
-    # A run builds two applications, so only what the backend is made of starts one.
+    # A run builds two applications, so only the backend, the code of its setting, and what builds and tests
+    # them start one.
     paths:
       - 'src/libslic3r/Compute/**'
       - 'src/libslic3r/CMakeLists.txt'
       - 'cmake/modules/WgpuNative.cmake'
+      - 'src/OrcaSlicer.cpp'
+      - 'src/slic3r/GUI/GUI_App.cpp'
+      - 'src/slic3r/GUI/Operations/PreferenceOps.cpp'
+      - 'tests/libslic3r/test_compute.cpp'
+      - 'tools/compute-bench/**'
+      - '.github/workflows/build_check_cache.yml'
+      - '.github/workflows/build_deps.yml'
+      - '.github/workflows/build_orca.yml'
       - '.github/workflows/compute_backend_os.yml'
 
 concurrency:
