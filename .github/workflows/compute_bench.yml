@@ -125,6 +125,8 @@ jobs:
       - name: Run the compute tests
         env:
           ORCA_COMPUTE_TEST_REQUIRE_DEVICE: 1
+          # The runner has a software device only, and the application's setting takes none unless told to.
+          ORCA_COMPUTE_SOFTWARE_DEVICE: 1
         run: |
           set -euo pipefail
           tar -xf build_tests.tar

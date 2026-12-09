@@ -21,6 +21,7 @@
 #include "libslic3r/Compute/Dispatcher.hpp"
 #include "libslic3r/Compute/OccludedRays.hpp"
 #ifdef ORCA_GPU_COMPUTE
+#include "libslic3r/Compute/Setup.hpp"
 #include "libslic3r/Compute/WgpuBackend.hpp"
 #endif
 #include "libslic3r/Point.hpp"
@@ -492,6 +493,54 @@ TEST_CASE("No wgpu backend is made of a device the machine does not have", "[Com
 
     CHECK(Compute::make_wgpu_backend(options, why_not) == nullptr);
     CHECK_FALSE(why_not.empty());
+}
+
+TEST_CASE("The compute backend setting names where the ops run, and the environment takes its place", "[Compute][Wgpu]")
+{
+    using Compute::Preference;
+    CHECK(Compute::preference_of_setting("cpu") == Preference::CpuOnly);
+    CHECK(Compute::preference_of_setting("auto") == Preference::Auto);
+    CHECK(Compute::preference_of_setting("gpu") == Preference::GpuPreferred);
+    CHECK_FALSE(Compute::preference_of_setting("").has_value());
+    CHECK_FALSE(Compute::preference_of_setting("GPU").has_value());
+
+    // A setting that was never stored, or that this version does not know, is the CPU.
+    CHECK(Compute::compute_preference("", "") == Preference::CpuOnly);
+    CHECK(Compute::compute_preference("vulkan", "") == Preference::CpuOnly);
+    CHECK(Compute::compute_preference("auto", "") == Preference::Auto);
+    // The environment wins where it names a preference, and is left aside where it names none.
+    CHECK(Compute::compute_preference("auto", "cpu") == Preference::CpuOnly);
+    CHECK(Compute::compute_preference("cpu", "gpu") == Preference::GpuPreferred);
+    CHECK(Compute::compute_preference("auto", "fast") == Preference::Auto);
+}
+
+TEST_CASE("Dispatchers that follow the setting share one wgpu backend, and a setting of the CPU offers none", "[Compute][Wgpu]")
+{
+    if (std::getenv("ORCA_COMPUTE_BACKEND") != nullptr)
+        SKIP("ORCA_COMPUTE_BACKEND takes the setting's place");
+
+    Compute::Dispatcher first, second;
+    Compute::apply_compute_backend_setting("gpu", first);
+    Compute::apply_compute_backend_setting("auto", second);
+    CHECK(first.preference() == Compute::Preference::GpuPreferred);
+    CHECK(second.preference() == Compute::Preference::Auto);
+
+    const std::shared_ptr<Compute::Backend> backend = first.usable_backend();
+    if (backend == nullptr) {
+        // The application takes a software device only where ORCA_COMPUTE_SOFTWARE_DEVICE says so.
+        if (std::getenv("ORCA_COMPUTE_TEST_REQUIRE_DEVICE") != nullptr && std::getenv("ORCA_COMPUTE_SOFTWARE_DEVICE") != nullptr)
+            FAIL("the setting gave no backend");
+    } else {
+        const BoxField field(4000);
+        CHECK(first.count_occluded_rays(field.query()) == Compute::count_occluded_rays(field.query()));
+    }
+    CHECK(second.usable_backend() == backend);
+
+    Compute::apply_compute_backend_setting("cpu", first);
+    CHECK(first.preference() == Compute::Preference::CpuOnly);
+    CHECK(first.usable_backend() == nullptr);
+    // The other dispatcher keeps its own.
+    CHECK(second.usable_backend() == backend);
 }
 
 #endif // ORCA_GPU_COMPUTE
