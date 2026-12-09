@@ -62,79 +62,40 @@ jobs:
       extra-build-args: -DORCA_ENABLE_GPU_COMPUTE=ON
     secrets: inherit
 
-  # One job for each build: a build may fail, or wait for a runner that does not come, and the other is still tested.
-  backend_tests_macos:
-    name: Backend tests (macOS arm64)
-    needs: build_macos
-    runs-on: macos-15
-    timeout-minutes: 20
-    env:
-      TEST_ARTIFACT: ${{ github.sha }}-tests-macos-arm64
-    steps: &backend_test_steps
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          lfs: 'false'
-          sparse-checkout: |
-            .github
-            tests
-      - name: Restore Test Artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: ${{ env.TEST_ARTIFACT }}
-      - name: Run the compute tests
-        shell: bash
-        env:
-          # A runner without a device fails the tests of the backend, which a machine without one skips.
-          ORCA_COMPUTE_TEST_REQUIRE_DEVICE: 1
-          # The Windows runner has a software device only, and the application's setting takes none unless told to.
-          ORCA_COMPUTE_SOFTWARE_DEVICE: 1
-        run: |
-          set -euo pipefail
-          tar -xf build_tests.tar
-          tests=$(find . -type f \( -name libslic3r_tests -o -name libslic3r_tests.exe \) | head -n 1)
-          [ -n "$tests" ] || { echo "no libslic3r_tests in the test artifact" >&2; exit 1; }
-          "$tests" "[Compute]" --warn NoAssertions --order rand 2>&1 | tee compute_tests.log
-          {
-            echo "## The compute tests, $RUNNER_OS"
-            echo '```'
-            grep -m 1 'Compute: the backend is' compute_tests.log | sed 's/^.*Compute: //' || echo 'no backend was made'
-            tail -n 2 compute_tests.log
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  backend_tests_windows:
-    name: Backend tests (Windows x64)
-    needs: build_windows
-    runs-on: windows-latest
-    timeout-minutes: 20
-    env:
-      TEST_ARTIFACT: ${{ github.sha }}-tests-windows-x64
-    steps: *backend_test_steps
-
+  # One job for each build: a build may fail, or wait for a runner that does not come, and the other is still
+  # tested. The tests and the slices share the job, because hosted macOS arm64 runners are scarce: a job of its
+  # own for the tests went five tries without one.
+  #
   # The G-code of a platform is its own: compilers and math libraries differ, so the baseline of Linux does not
   # hold here. What has to hold is that the backend changes nothing, on the same build.
-  slices_macos:
-    name: Slice the corpus on the CPU and on the backend (macOS arm64)
+  check_macos:
+    name: Test and slice on the backend (macOS arm64)
     needs: build_macos
     runs-on: macos-15
-    timeout-minutes: 120
+    timeout-minutes: 140
     env:
       PYTHON: python3
       RESULTS: compute-backend-macos-arm64
+      TEST_ARTIFACT: ${{ github.sha }}-tests-macos-arm64
     defaults:
       run:
         shell: bash
-    steps: &slice_steps
+    steps: &check_steps
       - name: Checkout
         uses: actions/checkout@v7
         with:
           lfs: 'false'
           sparse-checkout: |
+            /tests/
             /tools/compute-bench/
             /scripts/gcode_fingerprint.py
             /resources/handy_models/
           sparse-checkout-cone-mode: false
+      - name: Restore Test Artifact
+        id: test_artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.TEST_ARTIFACT }}
       - name: Download the app bundle
         if: runner.os == 'macOS'
         uses: actions/download-artifact@v8
@@ -214,6 +175,27 @@ jobs:
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
           exit "$status"
+      # After the slices, and also when they fail, so that one job reports both.
+      - name: Run the compute tests
+        if: ${{ !cancelled() && steps.test_artifact.outcome == 'success' }}
+        env:
+          # A runner without a device fails the tests of the backend, which a machine without one skips.
+          ORCA_COMPUTE_TEST_REQUIRE_DEVICE: 1
+          # The Windows runner has a software device only, and the application's setting takes none unless told to.
+          ORCA_COMPUTE_SOFTWARE_DEVICE: 1
+        run: |
+          set -euo pipefail
+          tar -xf build_tests.tar
+          tests=$(find . -type f \( -name libslic3r_tests -o -name libslic3r_tests.exe \) | head -n 1)
+          [ -n "$tests" ] || { echo "no libslic3r_tests in the test artifact" >&2; exit 1; }
+          "$tests" "[Compute]" --warn NoAssertions --order rand 2>&1 | tee compute_tests.log
+          {
+            echo "## The compute tests, $RUNNER_OS"
+            echo '```'
+            grep -m 1 'Compute: the backend is' compute_tests.log | sed 's/^.*Compute: //' || echo 'no backend was made'
+            tail -n 2 compute_tests.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload the results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
@@ -229,15 +211,16 @@ jobs:
           if-no-files-found: warn
 
   # The corpus runner reads no status from the Windows CLI, so the times have no stages.
-  slices_windows:
-    name: Slice the corpus on the CPU and on the backend (Windows x64)
+  check_windows:
+    name: Test and slice on the backend (Windows x64)
     needs: build_windows
     runs-on: windows-latest
-    timeout-minutes: 150
+    timeout-minutes: 170
     env:
       PYTHON: python
       RESULTS: compute-backend-windows-x64
+      TEST_ARTIFACT: ${{ github.sha }}-tests-windows-x64
     defaults:
       run:
         shell: bash
-    steps: *slice_steps
+    steps: *check_steps
