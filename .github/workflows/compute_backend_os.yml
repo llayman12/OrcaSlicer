@@ -4,7 +4,7 @@ name: Compute backend (macOS and Windows)
 #
 # Builds OrcaSlicer with ORCA_ENABLE_GPU_COMPUTE=ON for macOS and for Windows and runs the tests of the compute
 # ops on the device the runner has: Metal on the GPU of the macOS runner, Direct3D 12 on the software device of
-# the Windows runner. On macOS it also slices the corpus on the CPU and with the ops on the backend, and fails
+# the Windows runner. On both it also slices the corpus on the CPU and with the ops on the backend, and fails
 # when the two G-codes differ. compute_bench_gpu.yml does all of that for Linux.
 on:
   workflow_dispatch:
@@ -119,7 +119,13 @@ jobs:
     needs: build_macos
     runs-on: macos-15
     timeout-minutes: 120
-    steps:
+    env:
+      PYTHON: python3
+      RESULTS: compute-backend-macos-arm64
+    defaults:
+      run:
+        shell: bash
+    steps: &slice_steps
       - name: Checkout
         uses: actions/checkout@v7
         with:
@@ -130,37 +136,52 @@ jobs:
             /resources/handy_models/
           sparse-checkout-cone-mode: false
       - name: Download the app bundle
+        if: runner.os == 'macOS'
         uses: actions/download-artifact@v8
         with:
           name: OrcaSlicer_Mac_bundle_arm64_${{ github.sha }}
           path: ${{ runner.temp }}/bundle
-      - name: Unpack the app bundle
+      # Named after the version, which this workflow does not know.
+      - name: Download the portable app
+        if: runner.os == 'Windows'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: OrcaSlicer_Windows_*_portable
+          path: ${{ runner.temp }}/bundle
+      - name: Find the slicer
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP/bundle"
-          tar -xzf OrcaSlicer_Mac_bundle_arm64_*.tar.gz
-          bin="$PWD/OrcaSlicer/OrcaSlicer.app/Contents/MacOS/OrcaSlicer"
-          [ -x "$bin" ] || { echo "no OrcaSlicer binary in the app bundle" >&2; exit 1; }
+          # The bash of the Windows runner and the Python it starts both read C:/a/b; RUNNER_TEMP is C:\a\b.
+          tmp=$(cygpath -m "$RUNNER_TEMP" 2>/dev/null || printf '%s' "$RUNNER_TEMP")
+          echo "TMP_DIR=$tmp" >> "$GITHUB_ENV"
+          if [ "$RUNNER_OS" = macOS ]; then
+            tar -xzf "$tmp"/bundle/OrcaSlicer_Mac_bundle_arm64_*.tar.gz -C "$tmp/bundle"
+            bin="$tmp/bundle/OrcaSlicer/OrcaSlicer.app/Contents/MacOS/OrcaSlicer"
+          else
+            bin=$(find "$tmp/bundle" -name orca-slicer.exe | head -n 1)
+          fi
+          [ -n "$bin" ] && [ -f "$bin" ] || { echo "no slicer in the app artifact" >&2; exit 1; }
           echo "ORCA_BIN=$bin" >> "$GITHUB_ENV"
       - name: Slice the corpus on the CPU
         env:
           ORCA_COMPUTE_BACKEND: cpu
         run: |
-          python3 tools/compute-bench/run_corpus.py --bin "$ORCA_BIN" --out "$RUNNER_TEMP/cpu" --work "$RUNNER_TEMP/cpu-work" --repeat 1
+          "$PYTHON" tools/compute-bench/run_corpus.py --bin "$ORCA_BIN" --out "$TMP_DIR/cpu" --work "$TMP_DIR/cpu-work" --repeat 1
       - name: Slice the corpus with the ops on the backend
         env:
           ORCA_COMPUTE_BACKEND: gpu
+          # The Windows runner has a software device only.
           ORCA_COMPUTE_SOFTWARE_DEVICE: 1
         run: |
-          python3 tools/compute-bench/run_corpus.py --bin "$ORCA_BIN" --out "$RUNNER_TEMP/gpu" --work "$RUNNER_TEMP/gpu-work" --repeat 1
+          "$PYTHON" tools/compute-bench/run_corpus.py --bin "$ORCA_BIN" --out "$TMP_DIR/gpu" --work "$TMP_DIR/gpu-work" --repeat 1
       - name: Publish the times
         if: ${{ !cancelled() }}
         run: |
           {
             echo '## On the CPU'
-            cat "$RUNNER_TEMP/cpu/summary.md"
+            cat "$TMP_DIR/cpu/summary.md"
             echo '## With the ops on the backend'
-            cat "$RUNNER_TEMP/gpu/summary.md"
+            cat "$TMP_DIR/gpu/summary.md"
           } >> "$GITHUB_STEP_SUMMARY"
       # A comparison of two CPU runs would pass as well, so the ops have to have run on the backend.
       - name: Count the ops that ran on the backend
@@ -169,27 +190,27 @@ jobs:
           {
             echo '## Compute ops on the backend'
             echo '```'
-            grep -h -m 1 'Compute: the backend is' "$RUNNER_TEMP"/gpu/logs/*.run0.log | sed 's/^.*Compute: //; s/, made in .*//' | sort -u || true
-            for log in "$RUNNER_TEMP"/gpu/logs/*.run0.log; do
+            grep -h -m 1 'Compute: the backend is' "$TMP_DIR"/gpu/logs/*.run0.log | sed 's/^.*Compute: //; s/, made in .*//' | sort -u || true
+            for log in "$TMP_DIR"/gpu/logs/*.run0.log; do
               awk -v name="$(basename "$log" .run0.log)" '/Compute: count_occluded_rays on wgpu.* rays in / { n++; s += $(NF-1) }
                 /Compute: count_occluded_rays on the CPU.* rays in / { c++ }
                 END { printf "%-26s %3d ops on the backend, %8.3f s, %3d ops on the CPU\n", name, n, s, c }' "$log"
             done
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
-          total=$(cat "$RUNNER_TEMP"/gpu/logs/*.run0.log | grep -c 'Compute: count_occluded_rays on wgpu' || true)
+          total=$(cat "$TMP_DIR"/gpu/logs/*.run0.log | grep -c 'Compute: count_occluded_rays on wgpu' || true)
           [ "$total" -gt 0 ] || { echo "no op ran on the backend" >&2; exit 1; }
       - name: Compare the G-code of the two
         run: |
           set -euo pipefail
-          python3 scripts/gcode_fingerprint.py fingerprint "$RUNNER_TEMP/cpu/gcode" -o "$RUNNER_TEMP/cpu.tsv"
-          python3 scripts/gcode_fingerprint.py fingerprint "$RUNNER_TEMP/gpu/gcode" -o "$RUNNER_TEMP/gpu.tsv"
+          "$PYTHON" scripts/gcode_fingerprint.py fingerprint "$TMP_DIR/cpu/gcode" -o "$TMP_DIR/cpu.tsv"
+          "$PYTHON" scripts/gcode_fingerprint.py fingerprint "$TMP_DIR/gpu/gcode" -o "$TMP_DIR/gpu.tsv"
           status=0
-          python3 scripts/gcode_fingerprint.py compare "$RUNNER_TEMP/cpu.tsv" "$RUNNER_TEMP/gpu.tsv" > "$RUNNER_TEMP/compare.txt" 2>&1 || status=$?
+          "$PYTHON" scripts/gcode_fingerprint.py compare "$TMP_DIR/cpu.tsv" "$TMP_DIR/gpu.tsv" > "$TMP_DIR/compare.txt" 2>&1 || status=$?
           {
             echo '## G-code on the backend against G-code on the CPU'
             echo '```'
-            cat "$RUNNER_TEMP/compare.txt"
+            cat "$TMP_DIR/compare.txt"
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
           exit "$status"
@@ -197,7 +218,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
-          name: compute-backend-macos-arm64
+          name: ${{ env.RESULTS }}
           path: |
             ${{ runner.temp }}/cpu/summary.json
             ${{ runner.temp }}/gpu/summary.json
@@ -206,3 +227,17 @@ jobs:
             ${{ runner.temp }}/*.tsv
           retention-days: 5
           if-no-files-found: warn
+
+  # The corpus runner reads no status from the Windows CLI, so the times have no stages.
+  slices_windows:
+    name: Slice the corpus on the CPU and on the backend (Windows x64)
+    needs: build_windows
+    runs-on: windows-latest
+    timeout-minutes: 150
+    env:
+      PYTHON: python
+      RESULTS: compute-backend-windows-x64
+    defaults:
+      run:
+        shell: bash
+    steps: *slice_steps

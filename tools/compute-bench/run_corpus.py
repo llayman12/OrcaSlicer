@@ -11,7 +11,8 @@ presets and ORCA_SOURCE_DATE_EPOCH set so that a slice repeats, and writes to --
     summary.md            the same as tables
 
 The time per stage comes from the status lines the CLI writes to --pipe, stamped as they
-arrive. The log itself carries no times.
+arrive. The log itself carries no times. The CLI writes them on Linux only, so on other
+systems the summary has the wall time of each run and no stages.
 
 Two binaries are compared by fingerprinting both gcode/ folders:
 
@@ -43,6 +44,8 @@ import gcode_fingerprint  # noqa: E402
 
 SOURCE_DATE_EPOCH = "1000000000"
 CASE_TIMEOUT_S = 45 * 60
+# The CLI writes its status to --pipe on Linux only, and the pipe is a FIFO, which Windows does not have.
+STATUS_PIPE = sys.platform.startswith("linux")
 BEFORE_FIRST_STATUS = "(loading and arranging)"
 # "12.34%<tab>orca-slicer<tab>[.] Slic3r::slice_facet(...)", from perf report.
 PERF_ROW = re.compile(r"^\s*([\d.]+)%\s+(\S+)\s+\[.\]\s+(.*)$")
@@ -223,15 +226,17 @@ def command(binary, case, case_dir, settings, filaments, model, run_dir, log_pat
     if filaments:
         cmd += ["--load-filaments", ";".join(filaments)]
     # Without --logfile the CLI logs to a file of its own naming in the working folder, and nothing to the console.
-    return cmd + [*case.get("args", []), "--debug", "3", "--logfile", log_path, "--pipe", pipe_path,
-                  "--slice", str(case.get("slice", 0)), "--outputdir", run_dir, model]
+    cmd += [*case.get("args", []), "--debug", "3", "--logfile", log_path]
+    if STATUS_PIPE:
+        cmd += ["--pipe", pipe_path]
+    return cmd + ["--slice", str(case.get("slice", 0)), "--outputdir", run_dir, model]
 
 
 def slice_once(cmd, run_dir, out_path, pipe_path, wrapper=()):
-    """Run one slice. Returns (exit code or "timeout", wall seconds, stages)."""
+    """Run one slice. Returns (exit code or "timeout", wall seconds, stages); no stages without the status pipe."""
     shutil.rmtree(run_dir, ignore_errors=True)
     os.makedirs(run_dir)
-    pipe = StatusPipe(pipe_path)
+    pipe = StatusPipe(pipe_path) if STATUS_PIPE else None
     started = time.perf_counter()
     with open(out_path, "wb") as printed:
         try:
@@ -240,6 +245,8 @@ def slice_once(cmd, run_dir, out_path, pipe_path, wrapper=()):
         except subprocess.TimeoutExpired:
             code = "timeout"
     ended = time.perf_counter()
+    if pipe is None:
+        return code, ended - started, []
     pipe.close()
     return code, ended - started, stage_times(pipe.events, started, ended)
 
@@ -349,12 +356,15 @@ def write_summary(rows, out, binary):
         lines.append(f"| {row['id']} | {row['status']} | {min(walls, default=0):.1f} | "
                      f"{', '.join(f'{w:.1f}' for w in walls)} | {triangles or '-'} | {size:.1f} | {digest or '-'} | {repeats} |")
 
-    lines += ["", "## Stages", "",
-              "Wall time from each slicing status to the next, in the fastest run. The CLI only passes on a status "
-              "whose percentage is above the last one, so on a plate with several objects a stage that runs again "
-              "is counted under the stage before it, and everything after the last status is counted under it.", ""]
+    if not STATUS_PIPE:
+        lines += ["", "No stages: the CLI reports its status on Linux only."]
+    else:
+        lines += ["", "## Stages", "",
+                  "Wall time from each slicing status to the next, in the fastest run. The CLI only passes on a status "
+                  "whose percentage is above the last one, so on a plate with several objects a stage that runs again "
+                  "is counted under the stage before it, and everything after the last status is counted under it.", ""]
     for row in rows:
-        if not row["runs"]:
+        if not row["runs"] or not STATUS_PIPE:
             continue
         run = min(row["runs"], key=lambda r: r["wall_s"])
         lines += [f"### {row['id']} ({run['wall_s']:.1f} s)", "", "| stage | seconds | share |", "|---|---|---|"]
@@ -404,7 +414,7 @@ def usable_perf(perf):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--bin", required=True, help="orca-slicer binary, or the AppRun of an extracted AppImage")
+    parser.add_argument("--bin", required=True, help="orca-slicer binary (orca-slicer.exe on Windows), or the AppRun of an extracted AppImage")
     parser.add_argument("--out", required=True, help="folder for the results")
     parser.add_argument("--work", help="scratch folder (default: <out>/work, removed at the end)")
     parser.add_argument("--corpus", default=os.path.join(HERE, "corpus.json"))
