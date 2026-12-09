@@ -11,9 +11,15 @@ downloaded from the branch. Nothing is installed, and everything stays in -Out.
 Run it from PowerShell:
     powershell -ExecutionPolicy Bypass -File time_on_windows.ps1 -App "$env:USERPROFILE\Downloads\OrcaSlicer_Windows_V2.6.0-dev_x64_portable.zip"
 
-.github/workflows/compute_timing_check.yml runs it on a Windows runner whenever it changes.
+A laptop slows a program down when it is on battery, in a power-saving mode, or not in front, and a
+slowdown that lasts a few minutes would land on one mode only. So the modes take turns: each round slices
+the corpus once on the CPU, once on Auto and once on the GPU. Keep the laptop on its charger, set Windows'
+power mode to Best performance, and leave this window in front until it is done.
 
-Close other heavy programs and keep a laptop on its charger, as the times are compared with each other.
+Besides the wall time of each slice, results.txt has the time of the ray casts inside it, from the
+slicer's log. Those are the only part of a slice the GPU changes.
+
+.github/workflows/compute_timing_check.yml runs it on a Windows runner whenever it changes.
 
 .PARAMETER App
 The portable build: the downloaded artifact zip or the folder that holds orca-slicer.exe.
@@ -22,7 +28,7 @@ The portable build: the downloaded artifact zip or the folder that holds orca-sl
 Folder for the results. Default: orca-compute-timing in the user folder, which OneDrive does not sync.
 
 .PARAMETER Repeat
-Slices per case and mode. The best of them is compared. Default: 3.
+Rounds; each slices every case once in each mode. The best of the rounds is compared. Default: 3.
 
 .PARAMETER Device
 Only a GPU whose name contains this, for a machine with more than one. Default: the backend's choice, a
@@ -46,6 +52,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest and Expand-Archive are far slower with the bar.
+$Invariant = [Globalization.CultureInfo]::InvariantCulture
 
 # Windows PowerShell turns a native program's stderr into errors, which 'Stop' would throw on, so the
 # functions that start Python run with 'Continue'.
@@ -69,11 +76,23 @@ function Invoke-Python([string[]]$Arguments) {
     return $LASTEXITCODE
 }
 
-# Runs Python and returns what it printed, stdout and stderr together.
+# Runs Python and returns its exit code and what it printed, stdout and stderr together.
 function Get-PythonOutput([string[]]$Arguments) {
     $ErrorActionPreference = 'Continue'
     $all = @($script:Python | Select-Object -Skip 1) + $Arguments
-    return ((& $script:Python[0] @all 2>&1 | ForEach-Object { "$_" }) -join "`n").Trim()
+    $text = ((& $script:Python[0] @all 2>&1 | ForEach-Object { "$_" }) -join "`n").Trim()
+    return @{ code = $LASTEXITCODE; text = $text }
+}
+
+function Format-Number($value, [string]$format = 'F2') {
+    if ($null -eq $value) { return '-' }
+    return ([double]$value).ToString($format, $Invariant)
+}
+
+function Get-Minimum($values) {
+    $kept = @($values | Where-Object { $null -ne $_ })
+    if (-not $kept) { return $null }
+    return ($kept | Measure-Object -Minimum).Minimum
 }
 
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
@@ -115,107 +134,164 @@ foreach ($file in $files) {
 }
 $runner = Join-Path $src 'tools/compute-bench/run_corpus.py'
 $fingerprint = Join-Path $src 'scripts/gcode_fingerprint.py'
+$cases = @((Get-Content -Raw (Join-Path $src 'tools/compute-bench/corpus.json') | ConvertFrom-Json).cases | ForEach-Object { $_.id })
 
-# The three modes. ORCA_COMPUTE_BACKEND takes the place of the Preferences setting. The work folder is
-# shared, so the generated models are made once.
+# The rounds. ORCA_COMPUTE_BACKEND takes the place of the Preferences setting. The work folder is shared,
+# so the generated models are made once.
 if ($SoftwareDevice) { $env:ORCA_COMPUTE_SOFTWARE_DEVICE = '1' } else { Remove-Item Env:ORCA_COMPUTE_SOFTWARE_DEVICE -ErrorAction SilentlyContinue }
 if ($Device) { $env:ORCA_COMPUTE_DEVICE = $Device } else { Remove-Item Env:ORCA_COMPUTE_DEVICE -ErrorAction SilentlyContinue }
 $modes = @('cpu', 'auto', 'gpu')
-$failed = @()
 foreach ($mode in $modes) {
-    Write-Host "`n== Slicing the corpus with ORCA_COMPUTE_BACKEND=$mode, $Repeat times per case"
-    $env:ORCA_COMPUTE_BACKEND = $mode
     $modeOut = Join-Path $Out $mode
     if (Test-Path $modeOut) { Remove-Item -Recurse -Force $modeOut }
-    $code = Invoke-Python @($runner, '--bin', $slicer.FullName, '--out', $modeOut, '--work', (Join-Path $Out 'work'), '--repeat', "$Repeat")
-    if ($code -ne 0) { $failed += $mode }
+}
+$failed = @()
+for ($round = 1; $round -le $Repeat; $round++) {
+    foreach ($mode in $modes) {
+        Write-Host "`n== Round $round of $Repeat, ORCA_COMPUTE_BACKEND=$mode"
+        $env:ORCA_COMPUTE_BACKEND = $mode
+        $code = Invoke-Python @($runner, '--bin', $slicer.FullName, '--out', (Join-Path $Out "$mode/round$round"),
+                                '--work', (Join-Path $Out 'work'), '--repeat', '1')
+        if ($code -ne 0) { $failed += "$mode round $round" }
+    }
 }
 Remove-Item Env:ORCA_COMPUTE_BACKEND -ErrorAction SilentlyContinue
 
-# Same G-code in every mode.
+# Wall time, ray casts and backend start-up per mode, round and case.
+$wall = @{}; $status = @{}; $rays = @{}; $gpuOps = @{}; $cpuOps = @{}
+$startups = @(); $backend = @(); $warnings = @()
 foreach ($mode in $modes) {
-    Get-PythonOutput @($fingerprint, 'fingerprint', (Join-Path $Out "$mode/gcode"), '-o', (Join-Path $Out "$mode.tsv")) | Out-Null
-}
-$compare = @{}
-foreach ($mode in @('auto', 'gpu')) {
-    $compare[$mode] = Get-PythonOutput @($fingerprint, 'compare', (Join-Path $Out 'cpu.tsv'), (Join-Path $Out "$mode.tsv"))
-    Set-Content -Path (Join-Path $Out "compare-cpu-$mode.txt") -Value $compare[$mode]
-}
-
-# What ran on the GPU, from the logs of the first slice of each case.
-function Get-OpLines([string]$Mode) {
-    $lines = @()
-    foreach ($log in Get-ChildItem -Path (Join-Path $Out "$Mode/logs") -File -Filter '*.run0.log' -ErrorAction SilentlyContinue) {
-        $case = $log.Name -replace '\.run0\.log$', ''
-        $content = Get-Content -Path $log.FullName
-        $gpu = @($content | Select-String 'Compute: count_occluded_rays on wgpu.* rays in ').Count
-        $cpu = @($content | Select-String 'Compute: count_occluded_rays on the CPU.* rays in ').Count
-        $lines += ('{0,-26} {1,3} ops on the GPU, {2,3} on the CPU' -f $case, $gpu, $cpu)
-    }
-    return $lines
-}
-$gpuLogs = @(Get-ChildItem -Path (Join-Path $Out 'gpu/logs') -File -Filter '*.run0.log' -ErrorAction SilentlyContinue)
-$backend = @($gpuLogs | Select-String -Pattern 'Compute: (the backend is .*|no backend .*)' |
-    ForEach-Object { $_.Matches[0].Groups[1].Value -replace ', made in .*$', '' } | Sort-Object -Unique)
-$warnings = @($gpuLogs | Select-String -Pattern 'Compute: .*(failed|gave up|timeout|lost).*' |
-    ForEach-Object { $_.Line -replace '^.*Compute: ', '' } | Sort-Object -Unique | Select-Object -First 10)
-
-# Best wall time per case and mode.
-$best = @{}
-foreach ($mode in $modes) {
-    $summary = Join-Path $Out "$mode/summary.json"
-    if (-not (Test-Path $summary)) { continue }
-    foreach ($row in (Get-Content -Raw $summary | ConvertFrom-Json)) {
-        $walls = @($row.runs | ForEach-Object { [double]$_.wall_s })
-        $best["$mode/$($row.id)"] = @{ best = ($walls | Measure-Object -Minimum).Minimum; status = $row.status }
+    for ($round = 1; $round -le $Repeat; $round++) {
+        $dir = Join-Path $Out "$mode/round$round"
+        $summary = Join-Path $dir 'summary.json'
+        if (Test-Path $summary) {
+            foreach ($row in (Get-Content -Raw $summary | ConvertFrom-Json)) {
+                $key = "$mode/$round/$($row.id)"
+                $status[$key] = $row.status
+                if ($row.status -eq 'ok' -and $row.runs) { $wall[$key] = [double]$row.runs[0].wall_s }
+            }
+        }
+        foreach ($case in $cases) {
+            $log = Join-Path $dir "logs/$case.run0.log"
+            if (-not (Test-Path $log)) { continue }
+            $key = "$mode/$round/$case"
+            $seconds = 0.0; $onGpu = 0; $onCpu = 0
+            # Select-String reads a large log far faster than Get-Content.
+            foreach ($line in (Select-String -Path $log -Pattern 'Compute: ' | ForEach-Object Line)) {
+                if ($line -match 'Compute: count_occluded_rays on (.+): \d+ rays in ([0-9.eE+-]+) s') {
+                    $seconds += [double]::Parse($Matches[2], $Invariant)
+                    if ($Matches[1] -eq 'the CPU') { $onCpu++ } else { $onGpu++ }
+                } elseif ($line -match 'Compute: the backend is (.+), made in ([0-9.eE+-]+) s') {
+                    $backend += $Matches[1]
+                    if ($mode -eq 'gpu') { $startups += [double]::Parse($Matches[2], $Invariant) }
+                } elseif ($line -match 'Compute: (no backend .*|.* failed at .*)') {
+                    $warnings += $Matches[1]
+                }
+            }
+            if ($onGpu + $onCpu -gt 0) { $rays[$key] = $seconds }
+            $gpuOps[$key] = $onGpu; $cpuOps[$key] = $onCpu
+        }
     }
 }
-$cases = @((Get-Content -Raw (Join-Path $src 'tools/compute-bench/corpus.json') | ConvertFrom-Json).cases | ForEach-Object { $_.id })
-function Format-Time($row) { if ($row) { '{0:N2}' -f $row.best } else { '-' } }
-function Format-Ratio($cpu, $row) { if ($cpu -and $row -and $row.best -gt 0) { '{0:N2}' -f ($cpu.best / $row.best) } else { '-' } }
+
+# Same G-code in every run as in the first CPU run.
+$tsv = @{}
+foreach ($mode in $modes) {
+    for ($round = 1; $round -le $Repeat; $round++) {
+        $file = Join-Path $Out "$mode-round$round.tsv"
+        $result = Get-PythonOutput @($fingerprint, 'fingerprint', (Join-Path $Out "$mode/round$round/gcode"), '-o', $file)
+        if ($result.code -eq 0) { $tsv["$mode/$round"] = $file }
+    }
+}
+$gcode = @()
+foreach ($mode in $modes) {
+    $differ = @()
+    for ($round = 1; $round -le $Repeat; $round++) {
+        if ($mode -eq 'cpu' -and $round -eq 1) { continue }
+        if (-not $tsv['cpu/1'] -or -not $tsv["$mode/$round"]) { $differ += "round ${round}: no G-code to compare"; continue }
+        $result = Get-PythonOutput @($fingerprint, 'compare', $tsv['cpu/1'], $tsv["$mode/$round"])
+        Set-Content -Path (Join-Path $Out "compare-cpu1-$mode$round.txt") -Value $result.text
+        if ($result.code -ne 0 -or $result.text -notmatch 'G-code is the same') { $differ += "round ${round}: $($result.text)" }
+    }
+    $runs = if ($mode -eq 'cpu') { $Repeat - 1 } else { $Repeat }
+    if (-not $differ) { $gcode += "${mode}: the same in all $runs runs" } else { $gcode += "${mode}: DIFFERENT"; $gcode += $differ }
+}
 
 # results.txt holds no user name, computer name or path, so it can be pasted anywhere.
 $cpuInfo = Get-CimInstance Win32_Processor | Select-Object -First 1
 $os = Get-CimInstance Win32_OperatingSystem
+$power = 'unknown'
+try {
+    Add-Type -AssemblyName System.Windows.Forms
+    $line = [System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus
+    $power = if ($line -eq 'Online') { 'plugged in' } elseif ($line -eq 'Offline') { 'on battery' } else { "$line" }
+    $schemes = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes' -ErrorAction SilentlyContinue
+    $overlay = if ($line -eq 'Offline') { $schemes.ActiveOverlayDcPowerScheme } else { $schemes.ActiveOverlayAcPowerScheme }
+    $names = @{ 'ded574b5-45a0-4f42-8737-46345c09c238' = 'Best performance'; '00000000-0000-0000-0000-000000000000' = 'Balanced';
+                '961cc777-2547-4f9d-8174-7d86181b8a7a' = 'Best power efficiency'; '3af9b8d9-7c97-431d-ad78-34a8bfea439f' = 'Better battery' }
+    if ($overlay) { $power += ", power mode " + $(if ($names[$overlay]) { $names[$overlay] } else { $overlay }) }
+} catch { }
+
 $report = @()
 $report += 'compute-bench timing on Windows'
 $report += "CPU: $($cpuInfo.Name.Trim()), $($cpuInfo.NumberOfCores) cores, $($cpuInfo.NumberOfLogicalProcessors) threads"
 foreach ($gpu in Get-CimInstance Win32_VideoController) { $report += "GPU: $($gpu.Name), driver $($gpu.DriverVersion)" }
 $report += "Windows: $($os.Caption) $($os.Version)"
-$report += 'RAM: {0:N0} GB' -f ($os.TotalVisibleMemorySize / 1MB)
-$report += "Build: $(Split-Path $App -Leaf), corpus from $Ref, best of $Repeat"
-$report += "Backend: $(if ($backend) { $backend -join '; ' } else { 'none logged' })"
+$report += 'RAM: {0} GB' -f [math]::Round($os.TotalVisibleMemorySize / 1MB)
+$report += "Power: $power"
+$report += "Build: $(Split-Path $App -Leaf), corpus from $Ref, $Repeat rounds, modes taking turns"
+$report += "Backend: $(if ($backend) { ($backend | Sort-Object -Unique) -join '; ' } else { 'none logged' })"
+if ($startups) {
+    $sorted = @($startups | Sort-Object)
+    $report += 'Backend start-up per slice: median {0} s, from {1} to {2} s, over {3} slices' -f (Format-Number $sorted[[int][math]::Floor(($sorted.Count - 1) / 2)] 'F3'),
+        (Format-Number $sorted[0] 'F3'), (Format-Number $sorted[-1] 'F3'), $sorted.Count
+}
+
 $report += ''
-$report += ('{0,-26} {1,9} {2,9} {3,9} {4,9} {5,9}' -f 'case', 'cpu s', 'auto s', 'gpu s', 'cpu/auto', 'cpu/gpu')
+$report += 'Whole slice, best of the rounds, seconds. Spread is the slowest round over the fastest, of the mode that varied most.'
+$report += ('{0,-24} {1,8} {2,8} {3,8} {4,9} {5,8} {6,7}' -f 'case', 'cpu', 'auto', 'gpu', 'cpu/auto', 'cpu/gpu', 'spread')
 foreach ($case in $cases) {
-    $c = $best["cpu/$case"]; $a = $best["auto/$case"]; $g = $best["gpu/$case"]
-    if (-not $c) { continue }
-    $report += ('{0,-26} {1,9} {2,9} {3,9} {4,9} {5,9}' -f $case, (Format-Time $c), (Format-Time $a), (Format-Time $g), (Format-Ratio $c $a), (Format-Ratio $c $g))
-}
-foreach ($mode in $modes) {
-    foreach ($case in $cases) {
-        $row = $best["$mode/$case"]
-        if ($row -and $row.status -ne 'ok') { $report += "$mode/$case`: $($row.status)" }
+    $best = @{}; $spread = $null
+    foreach ($mode in $modes) {
+        $values = @(1..$Repeat | ForEach-Object { $wall["$mode/$_/$case"] } | Where-Object { $null -ne $_ })
+        if (-not $values) { continue }
+        $measure = $values | Measure-Object -Minimum -Maximum
+        $best[$mode] = $measure.Minimum
+        if ($measure.Minimum -gt 0) { $spread = [math]::Max([double]$(if ($spread) { $spread } else { 0 }), $measure.Maximum / $measure.Minimum) }
     }
+    $ratio = { param($m) if ($best['cpu'] -and $best[$m]) { Format-Number ($best['cpu'] / $best[$m]) } else { '-' } }
+    $report += ('{0,-24} {1,8} {2,8} {3,8} {4,9} {5,8} {6,7}' -f $case, (Format-Number $best['cpu']), (Format-Number $best['auto']),
+        (Format-Number $best['gpu']), (& $ratio 'auto'), (& $ratio 'gpu'), (Format-Number $spread))
+}
+
+$report += ''
+$report += 'Ray casts inside the slice, best of the rounds, seconds summed over the ops (ops of different objects can overlap).'
+$report += ('{0,-24} {1,5} {2,9} {3,9} {4,8} {5,15}' -f 'case', 'ops', 'cpu', 'gpu', 'cpu/gpu', 'auto put on GPU')
+foreach ($case in $cases) {
+    $cpuRays = Get-Minimum @(1..$Repeat | ForEach-Object { $rays["cpu/$_/$case"] })
+    $gpuRays = Get-Minimum @(1..$Repeat | ForEach-Object { $rays["gpu/$_/$case"] })
+    $ops = [int]$gpuOps["gpu/1/$case"] + [int]$cpuOps["gpu/1/$case"]
+    $auto = '{0} of {1}' -f [int]$gpuOps["auto/1/$case"], ([int]$gpuOps["auto/1/$case"] + [int]$cpuOps["auto/1/$case"])
+    $ratio = if ($cpuRays -and $gpuRays) { Format-Number ($cpuRays / $gpuRays) } else { '-' }
+    $report += ('{0,-24} {1,5} {2,9} {3,9} {4,8} {5,15}' -f $case, $ops, (Format-Number $cpuRays 'F3'), (Format-Number $gpuRays 'F3'), $ratio, $auto)
+}
+$gpuModeCpuOps = @($cases | ForEach-Object { $cpuOps["gpu/1/$_"] } | Measure-Object -Sum).Sum
+if ($gpuModeCpuOps) { $report += "Ops the GPU mode left to the CPU in round 1: $gpuModeCpuOps" }
+
+foreach ($key in ($status.Keys | Sort-Object)) {
+    if ($status[$key] -ne 'ok') { $report += "${key}: $($status[$key])" }
 }
 $report += ''
-$report += 'G-code, auto against cpu:'
-$report += $compare['auto']
-$report += 'G-code, gpu against cpu:'
-$report += $compare['gpu']
-$report += ''
-$report += 'Ops in the first slice, gpu mode:'
-$report += Get-OpLines 'gpu'
-$report += 'Ops in the first slice, auto mode:'
-$report += Get-OpLines 'auto'
+$report += 'G-code against the first CPU run:'
+$report += $gcode
 if ($warnings) {
     $report += ''
     $report += 'Backend warnings:'
-    $report += $warnings
+    $report += @($warnings | Sort-Object -Unique | Select-Object -First 10)
 }
 if ($failed) {
     $report += ''
-    $report += "Modes where a case failed or did not repeat: $($failed -join ', ')"
+    $report += "Runs where a case failed: $($failed -join ', ')"
 }
 $resultsFile = Join-Path $Out 'results.txt'
 Set-Content -Path $resultsFile -Value $report
@@ -224,8 +300,7 @@ Set-Content -Path $resultsFile -Value $report
 $zip = Join-Path $Out 'compute-timing-results.zip'
 if (Test-Path $zip) { Remove-Item -Force $zip }
 $keep = @($resultsFile) + @(Get-ChildItem -Path $Out -File -Filter '*.tsv' | ForEach-Object FullName) +
-    @(Get-ChildItem -Path $Out -File -Filter 'compare-*.txt' | ForEach-Object FullName) +
-    @($modes | ForEach-Object { Join-Path $Out "$_/summary.json" } | Where-Object { Test-Path $_ })
+    @(Get-ChildItem -Path $Out -File -Filter 'compare-*.txt' | ForEach-Object FullName)
 Compress-Archive -Path $keep -DestinationPath $zip
 
 Write-Host "`n$($report -join "`n")"

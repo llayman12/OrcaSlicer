@@ -27,7 +27,8 @@ jobs:
   check:
     name: Run the timing script (Windows PowerShell)
     runs-on: windows-latest
-    timeout-minutes: 60
+    # Two rounds, so the comparison of rounds runs too. The software device takes about 10 minutes a round.
+    timeout-minutes: 75
     env:
       # Built at 0966426bf, whose libslic3r and app are the branch's current ones.
       BUILD_RUN: ${{ inputs.run_id || '48353595284' }}
@@ -50,7 +51,7 @@ jobs:
         shell: powershell
         run: |
           $PSVersionTable.PSVersion
-          .\tools\compute-timing\time_on_windows.ps1 -App "$env:RUNNER_TEMP\app" -Out "$env:RUNNER_TEMP\timing" -Repeat 1 -Ref "${{ github.sha }}" -SoftwareDevice
+          .\tools\compute-timing\time_on_windows.ps1 -App "$env:RUNNER_TEMP\app" -Out "$env:RUNNER_TEMP\timing" -Repeat 2 -Ref "${{ github.sha }}" -SoftwareDevice
       - name: Check the results
         shell: powershell
         run: |
@@ -58,9 +59,13 @@ jobs:
           "## results.txt`n``````n$results`n``````" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
           $problems = @()
           if ($results -notmatch 'Backend: the backend is wgpu') { $problems += 'no wgpu backend in the GPU mode' }
-          if ($results -notmatch 'G-code, gpu against cpu:\s+G-code is the same') { $problems += 'the GPU mode G-code is not reported the same' }
-          if ($results -notmatch 'plate_64_cubes\s+\d+\.\d+\s+\d+\.\d+\s+\d+\.\d+') { $problems += 'no times for plate_64_cubes in all three modes' }
-          if ($results -match 'failed or did not repeat') { $problems += 'a case failed' }
+          foreach ($mode in 'cpu', 'auto', 'gpu') {
+            if ($results -notmatch "(?m)^${mode}: the same in all \d+ runs") { $problems += "the $mode G-code is not reported the same in every run" }
+          }
+          if ($results -notmatch 'plate_64_cubes\s+\d+\.\d+\s+\d+\.\d+\s+\d+\.\d+') { $problems += 'no slice times for plate_64_cubes in all three modes' }
+          if ($results -notmatch 'plate_64_cubes\s+64\s+\d+\.\d+\s+\d+\.\d+') { $problems += 'no ray cast times for plate_64_cubes' }
+          if ($results -notmatch 'Backend start-up per slice: median') { $problems += 'no backend start-up times' }
+          if ($results -match 'Runs where a case failed') { $problems += 'a case failed' }
           if ($problems) { $problems | ForEach-Object { Write-Host "::error::$_" }; exit 1 }
       - name: Upload the results
         if: ${{ !cancelled() }}
