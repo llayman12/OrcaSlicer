@@ -18,6 +18,9 @@
 #include "slic3r/plugin/host/PluginPages.hpp"
 
 #include "libslic3r/AppConfig.hpp"
+#ifdef ORCA_GPU_COMPUTE
+#include "libslic3r/Compute/Setup.hpp"
+#endif
 #include "libslic3r/Format/DRC.hpp"
 #include "libslic3r/Format/bbs_3mf.hpp"
 #include "libslic3r/Preset.hpp"
@@ -182,6 +185,13 @@ std::vector<Preference> build_table()
                   "parametrically. This feature is experimental and still under development.")})
         .note = L("(Requires restart)");
     table.back().restart_needed = true;
+#endif
+#ifdef ORCA_GPU_COMPUTE
+    // The values are Compute::preference_of_setting()'s. The first is what a configuration without the key means.
+    t.choice("compute_backend", L("Compute backend"), {{"cpu", L("CPU only")}, {"auto", L("Auto")}, {"gpu", L("GPU preferred")}},
+             {L("Where the heavy steps of slicing run."),
+              L("Auto uses the GPU for the steps it is expected to be faster at, and GPU preferred for every step it can run."),
+              L("The G-code is the same either way, and the CPU takes over when there is no usable GPU or it fails.")});
 #endif
 
     //// GENERAL > AI features
@@ -852,6 +862,11 @@ void apply_preference(const std::string& key)
         if (config.get_bool("installed_networking"))
             app.CallAfter([] { wxGetApp().ShowDownNetPluginDlg(); });
 #endif // __WXMSW__
+#ifdef ORCA_GPU_COMPUTE
+    } else if (key == "compute_backend") {
+        // The next slice follows it.
+        Compute::apply_compute_backend_setting(config.get(key));
+#endif
     } else if (key == "developer_mode") {
         app.update_mode();
     } else if (key == "internal_developer_mode") {

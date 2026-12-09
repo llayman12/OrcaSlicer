@@ -126,16 +126,31 @@ hangs inside a call that has to block, as when a buffer is created, hangs the op
 
 ### Turning it on
 
-`setup_gpu_compute_from_environment()`, called at the start of the application, reads:
+A build with the option has a setting in Preferences, under General > Features: **Compute backend**, stored
+as `compute_backend` in the app configuration.
+
+| Stored | Shown | Meaning |
+|---|---|---|
+| `cpu`, or nothing stored | CPU only | `Preference::CpuOnly`. No device is started. |
+| `auto` | Auto | `Preference::Auto` |
+| `gpu` | GPU preferred | `Preference::GpuPreferred` |
+
+`apply_compute_backend_setting()` makes the dispatcher follow it. The GUI calls it once the app
+configuration is loaded and again whenever the setting changes, and the next slice follows the change. A
+change also gives a backend that failed three times another three tries. The setting needs no restart and
+invalidates nothing, as the G-code does not depend on it.
+
+Three environment variables stand beside the setting:
 
 | Variable | Meaning |
 |---|---|
-| `ORCA_COMPUTE_BACKEND` | `auto` for `Preference::Auto`, `gpu` for `Preference::GpuPreferred`. Unset or `cpu`, no backend is set up. |
+| `ORCA_COMPUTE_BACKEND` | `cpu`, `auto` or `gpu`: takes the setting's place. The command line has no setting, so there the variable alone says where the ops run, and without it they run on the CPU. |
 | `ORCA_COMPUTE_DEVICE` | Only a device whose name contains this. |
 | `ORCA_COMPUTE_SOFTWARE_DEVICE` | `1` to take a software device as well. |
 
-It hands the dispatcher a factory, so the device starts with the first op. The log names the device and the
-time it took to start, which the first op waits for and which is not in that op's own time. At level debug
-it has the rays each op left to the CPU and the parts of its time. The backend is never
-released: the dispatcher lives to the end of the process, where a graphics driver may
-have taken its own state down already.
+The process has one wgpu backend, which every dispatcher that follows the setting shares. It is made by the
+first op that is offered to it, so its device starts then and not with the application. The log names the
+device and the time it took to start, which that op waits for and which is not in the op's own time. At
+level debug it has the rays each op left to the CPU and the parts of its time. A machine without a usable
+device is found out once: the log says why, and every op runs on the CPU. The backend is never released: it
+lives to the end of the process, where a graphics driver may have taken its own state down already.

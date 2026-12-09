@@ -49,6 +49,9 @@
 #include <filesystem>
 #include <ctime>
 #include "libslic3r/AppConfig.hpp"
+#ifdef ORCA_GPU_COMPUTE
+#include "libslic3r/Compute/Setup.hpp"
+#endif
 #include <ios>
 #include <chrono>
 #include <functional>
@@ -2862,6 +2865,9 @@ void GUI_App::init_app_config()
     if (app_config->get("mcp_port").empty())
         app_config->set("mcp_port", std::to_string(Mcp::kDefaultPort));
     set_logging_level(Slic3r::level_string_to_boost(app_config->get("log_severity_level")));
+#ifdef ORCA_GPU_COMPUTE
+    Compute::apply_compute_backend_setting(app_config->get("compute_backend"));
+#endif
 
 }
 
