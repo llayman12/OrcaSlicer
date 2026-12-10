@@ -28,8 +28,11 @@ checks on macOS and Windows.
   all 100 comparisons, and the build with the option off slices the corpus to the baseline's G-code.
 - **On the Intel GPU of 2014 the plate of 64 cubes slices 1.9 times as fast and the three-object project
   1.26 times.** The other five cases are within the machine's noise: the Benchy at 1.13 times, the rest at
-  0.98 to 1.05. That machine has two cores, so its CPU is the weak side of the comparison. No current GPU
-  has run.
+  0.98 to 1.05. That machine has two cores, so its CPU is the weak side of the comparison.
+- **On a current laptop, an Intel Iris Xe against 12 cores under Windows, the ray cast itself is 2.5 to 3.9
+  times as fast on the GPU**, and the plate of 64 cubes slices 1.4 to 1.7 times as fast. The other cases are
+  inside that laptop's noise, which reached 1.2 times between modes doing the same work. Making the backend
+  costs about half a second there, once per process.
 - **For four of the seven corpus cases no backend of this op can matter.** The ray cast is 0.1 to 2.3% of
   those slices on a runner's four cores. It is about a fifth of the Benchy's, about half of the three-object
   project's and about three quarters of the plate of 64 cubes'.
@@ -241,6 +244,44 @@ three-object project. Seconds of wall time, median and range:
   desktop, and its GPU is slow against any current one. The ratio on a machine people slice on can be
   higher or lower, and is not known.
 
+### Whole slices on an Intel Iris Xe laptop under Windows
+
+The portable Windows build of run 48386943656, on a laptop with an Intel Core i7-1360P (4 performance and 8
+efficient cores, 16 threads), its Intel Iris Xe GPU (driver 32.0.101.7088), 16 GB and Windows 11, plugged in,
+in Windows' Best performance mode. `time_on_windows.ps1` sliced the corpus with the command line in three
+rounds, each round once on the CPU, once on Auto and once with every op on the GPU. Each slice is a process
+of its own. Best of the three rounds, seconds:
+
+| Case | Slice: CPU | Auto | GPU | CPU over Auto | CPU over GPU | Ray casts: CPU | GPU | CPU over GPU | Auto put on the GPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `benchy` | 2.85 | 2.69 | 2.66 | 1.06 | 1.07 | 0.323 | 0.082 | 3.91 | 1 of 1 |
+| `bunny_tree_support` | 12.83 | 10.99 | 11.65 | 1.17 | 1.10 | 0.170 | 0.056 | 3.04 | 1 of 1 |
+| `blob_2m_triangles` | 8.55 | 7.38 | 7.51 | 1.16 | 1.14 | 0.064 | 0.041 | 1.56 | 1 of 1 |
+| `box_gyroid` | 4.50 | 4.25 | 4.29 | 1.06 | 1.05 | 0.003 | 0.038 | 0.08 | 0 of 1 |
+| `box_gyroid_optimized` | 6.13 | 5.45 | 5.46 | 1.12 | 1.12 | 0.003 | 0.038 | 0.09 | 0 of 1 |
+| `plate_64_cubes` | 33.89 | 20.15 | 23.56 | 1.68 | 1.44 | 58.6 | 23.5 | 2.49 | 64 of 64 |
+| `orcasliced_3_filaments` | 10.53 | 8.30 | 10.14 | 1.27 | 1.04 | 9.60 | 2.91 | 3.30 | 3 of 3 |
+
+The ray casts' times are the ops' own, summed over a slice's ops, which overlap where a slice has several.
+
+- **Every slice gave the G-code of the first CPU slice**: the other two on the CPU and all six on Auto and on
+  the GPU.
+- **The ray cast is 2.5 to 3.9 times as fast on the GPU as on the 12 cores**, for every case with a mesh of
+  real size but the 2-million-triangle blob, whose cast takes the CPU 64 ms and the GPU 41. On 12 triangles
+  the GPU takes 13 times the CPU's 3 ms, and Auto left those to the CPU, as its rule says.
+- **The slices vary far more than the ray casts can explain.** Between the rounds of one mode a case's slice
+  varied by 1.4 to 3.5 times. Work that was the same in two modes came out different: the Gyroid boxes run
+  the CPU's op on the CPU and on Auto and differ by 1.06 and 1.12 times, and the plate and the project put
+  every op on the GPU on Auto and in GPU mode and differ by 1.17 and 1.22 times. A ratio within about 20% of
+  1 means nothing here.
+- **What the ray casts allow.** The Benchy saves 0.24 s of ray cast, the bunny 0.11 s and the blob 0.02 s:
+  at most 1.09, 1.01 and 1.00 times, before the backend's start-up of about half a second (below). Their
+  ratios of 1.06 to 1.17 are the noise. The plate's gain, 1.44 to 1.68 times, is far outside it. The project's,
+  1.04 to 1.27 times, is not.
+- **Against the 2014 Intel machine.** The GPU's lead over the CPU in the op itself is larger here, 2.5 to 3.9
+  times against 1.6 to 2.2, although the CPU has 12 cores in place of 2. The whole-slice gains are about the
+  same: the plate 1.4 to 1.7 times against 1.9, the project unresolved against 1.26.
+
 ### The op alone
 
 Seconds for one object's 750,000 rays: the CPU op with all the machine's cores, and the backend's second
@@ -327,8 +368,16 @@ before. On the Intel GPU, in the application, making the backend took 0.04 to 0.
 first one included. Under Auto the backend is made before it is asked whether the query suits it, so the
 Gyroid boxes paid that as well.
 
+On the Iris Xe laptop under Windows, making the backend took a median of 0.55 s, 0.33 to 0.73 s, in 21
+processes, and 0.16 to 0.18 s on the Windows runner's software device. Where the half second goes is not
+measured. The shader is compiled by FXC there, and then by the GPU's driver; DXC or a pipeline cache might
+shorten it, and neither has been tried. The application makes the backend once per process, at the first op
+that may use it, so a session pays it once. A command-line slice is a process of its own and pays it every
+time, which for the Benchy is more than the 0.24 s the op saves.
+
 This matters for the default of the setting. A first slice that waits seconds for a driver is a regression
-against the CPU for a Benchy, whatever the op gains, and it has been seen on the software driver only.
+against the CPU for a Benchy, whatever the op gains, and it has been seen on the software driver only. Half
+a second on the first slice of a session has been seen on a real GPU under Windows.
 
 ### A slice on a software device
 
@@ -343,8 +392,9 @@ Handoff §9: "If stage A gives <1.2× end-to-end gain on any model, record that 
 next ranked stage. Don't polish it." The op here is the seam placer's ray cast, which the profile ranked
 first in place of stage A.
 
-- On the one GPU measured end to end, the gain is 1.94 times on the plate of cubes and 1.26 times on the
-  three-object project, and below 1.2 times on the other five cases.
+- On the 2014 Intel GPU the gain is 1.94 times on the plate of cubes and 1.26 times on the three-object
+  project, and below 1.2 times on the other five cases. On the Iris Xe laptop it is 1.4 to 1.7 times on the
+  plate, and the rest are inside the noise.
 - From the shares, four of those five stay below 1.2 times on any device. The Benchy would need an op four
   to six times as fast as a runner's four cores.
 - The rule can be read two ways. If it asks for 1.2 times on at least one model, this op passes on two. If
@@ -372,10 +422,11 @@ first in place of stage A.
 
 ## Open, and whose decision
 
-- **A machine with a current GPU to time on.** The figures above are from the slowest GPU and the slowest
-  CPU likely to be met. The owner's.
+- **A machine with a discrete GPU to time on.** The two real GPUs timed are integrated Intel ones. The
+  owner's.
 - **The default of the setting**: Auto or CPU only. The owner's. Auto rests on the threshold rule above,
-  which was wrong on one of four GPUs.
+  which was wrong on one of four GPUs, and costs the first slice of a session about half a second on the
+  Windows laptop.
 - **Sharing seam visibility between identical objects on the CPU**: outside the compute layer, and it changes
   nothing in the G-code if nothing object-specific feeds the ray cast, which is not yet confirmed in the code.
 - **The next stage.** The profile's second is the Gyroid field, which cannot be byte-identical and needs the
