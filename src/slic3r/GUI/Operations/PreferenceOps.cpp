@@ -188,9 +188,9 @@ std::vector<Preference> build_table()
 #endif
 #ifdef ORCA_GPU_COMPUTE
     // The values are Compute::preference_of_setting()'s. The first is what a configuration without the key means.
-    t.choice("compute_backend", L("Compute backend"), {{"cpu", L("CPU only")}, {"auto", L("Auto")}, {"gpu", L("GPU preferred")}},
+    t.choice("compute_backend", L("Compute backend"), {{"auto", L("Auto")}, {"cpu", L("CPU only")}, {"gpu", L("GPU preferred")}},
              {L("Where the heavy steps of slicing run."),
-              L("Auto uses the GPU for the steps it is expected to be faster at, and GPU preferred for every step it can run."),
+              L("Auto uses the GPU for objects large and detailed enough to gain from it, and GPU preferred for every step it can run."),
               L("The G-code is the same either way, and the CPU takes over when there is no usable GPU or it fails.")});
 #endif
 

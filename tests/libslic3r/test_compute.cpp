@@ -312,6 +312,47 @@ TEST_CASE("The dispatcher does not make a backend under CpuOnly", "[Compute]")
     CHECK(made == 0);
 }
 
+TEST_CASE("Under Auto the dispatcher starts the backend at the first query its factory calls worth it", "[Compute]")
+{
+    SampleUnderBox      scene;
+    const auto          backend = std::make_shared<FakeBackend>();
+    int                 made    = 0;
+    Compute::Dispatcher dispatcher;
+    // Worth a device from two samples on.
+    dispatcher.set_backend_factory(
+        [&backend, &made]() {
+            ++made;
+            return backend;
+        },
+        [](const Compute::OccludedRaysQuery &query) { return query.samples.positions.size() >= 2; });
+    REQUIRE(dispatcher.preference() == Compute::Preference::Auto);
+
+    CHECK(scene.count(dispatcher) == std::vector<int>{ 1 });
+    CHECK(made == 0);
+
+    add_sample(scene.samples, Vec3f(7.f, 6.f, 0.f), up);
+    CHECK(scene.count(dispatcher) == std::vector<int>{ FakeBackend::its_count, FakeBackend::its_count });
+    CHECK(made == 1);
+}
+
+TEST_CASE("Under GpuPreferred the dispatcher starts the backend for a query its factory calls not worth it", "[Compute]")
+{
+    const SampleUnderBox scene;
+    const auto           backend = std::make_shared<FakeBackend>();
+    int                  made    = 0;
+    Compute::Dispatcher  dispatcher;
+    dispatcher.set_backend_factory(
+        [&backend, &made]() {
+            ++made;
+            return backend;
+        },
+        [](const Compute::OccludedRaysQuery &) { return false; });
+    dispatcher.set_preference(Compute::Preference::GpuPreferred);
+
+    CHECK(scene.count(dispatcher) == std::vector<int>{ FakeBackend::its_count });
+    CHECK(made == 1);
+}
+
 #ifdef ORCA_GPU_COMPUTE
 
 namespace {
@@ -495,6 +536,30 @@ TEST_CASE("No wgpu backend is made of a device the machine does not have", "[Com
     CHECK_FALSE(why_not.empty());
 }
 
+TEST_CASE("The wgpu backend expects to beat the CPU from a size of mesh and a number of rays on", "[Compute][Wgpu]")
+{
+    const BoxField field(400);
+    const size_t   triangles = field.mesh.indices.size();
+    const size_t   rays      = field.samples.positions.size() * field.directions.size();
+    REQUIRE(triangles == 1200); // 100 boxes of 12 triangles
+
+    Compute::WgpuBackendOptions options;
+    options.faster_from_triangles = triangles;
+    options.faster_from_rays      = rays;
+    CHECK(Compute::large_enough_for_wgpu(field.query(), options));
+
+    options.faster_from_triangles = triangles + 1;
+    CHECK_FALSE(Compute::large_enough_for_wgpu(field.query(), options));
+
+    options.faster_from_triangles = triangles;
+    options.faster_from_rays      = rays + 1;
+    CHECK_FALSE(Compute::large_enough_for_wgpu(field.query(), options));
+
+    // The application's rule leaves a mesh of 12 triangles to the CPU, as no GPU beat the CPU on one.
+    const SampleUnderBox box;
+    CHECK_FALSE(Compute::large_enough_for_wgpu({ box.mesh, box.tree, box.mesh.indices.size(), box.samples, hemisphere(25) }));
+}
+
 TEST_CASE("The compute backend setting names where the ops run, and the environment takes its place", "[Compute][Wgpu]")
 {
     using Compute::Preference;
@@ -504,10 +569,10 @@ TEST_CASE("The compute backend setting names where the ops run, and the environm
     CHECK_FALSE(Compute::preference_of_setting("").has_value());
     CHECK_FALSE(Compute::preference_of_setting("GPU").has_value());
 
-    // A setting that was never stored, or that this version does not know, is the CPU.
-    CHECK(Compute::compute_preference("", "") == Preference::CpuOnly);
-    CHECK(Compute::compute_preference("vulkan", "") == Preference::CpuOnly);
-    CHECK(Compute::compute_preference("auto", "") == Preference::Auto);
+    // A setting that was never stored, or that this version does not know, is Auto.
+    CHECK(Compute::compute_preference("", "") == Preference::Auto);
+    CHECK(Compute::compute_preference("vulkan", "") == Preference::Auto);
+    CHECK(Compute::compute_preference("cpu", "") == Preference::CpuOnly);
     // The environment wins where it names a preference, and is left aside where it names none.
     CHECK(Compute::compute_preference("auto", "cpu") == Preference::CpuOnly);
     CHECK(Compute::compute_preference("cpu", "gpu") == Preference::GpuPreferred);

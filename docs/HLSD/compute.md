@@ -52,7 +52,9 @@ A query the backend does not support runs on the CPU, and that is no failure of 
 A backend is set as an object, or as a factory the dispatcher calls once, at the first op that may go to a
 backend. Making a backend can mean starting a GPU device, which a session that never slices, or slices
 under `Preference::CpuOnly`, then never pays for. A factory that returns nothing or throws leaves every op
-to the CPU.
+to the CPU. A factory can come with a test of the query that needs no device: under `Preference::Auto` an
+op it rejects runs on the CPU without making the backend, so slicing only small models starts no device.
+Once the backend is made, its own `fit()` decides.
 
 A backend fails by returning false, by throwing a `std::exception`, or by returning a result of the wrong
 size. The dispatcher then logs a warning and runs the same query on the CPU, so the caller gets its result
@@ -131,9 +133,16 @@ as `compute_backend` in the app configuration.
 
 | Stored | Shown | Meaning |
 |---|---|---|
-| `cpu`, or nothing stored | CPU only | `Preference::CpuOnly`. No device is started. |
-| `auto` | Auto | `Preference::Auto` |
+| `auto`, or nothing stored | Auto | `Preference::Auto`. Each object's query goes to the GPU when it is large enough to gain, and the device starts at the first such query. |
+| `cpu` | CPU only | `Preference::CpuOnly`. No device is started. |
 | `gpu` | GPU preferred | `Preference::GpuPreferred` |
+
+The wgpu backend calls a query faster when its mesh has at least 1,000 triangles and it casts at least
+100,000 rays, on a device that is not a software one (`large_enough_for_wgpu()`). Both come from the
+measurements: no GPU beat the CPU on a mesh of 12 or 24 triangles, where the transfer and the start of the
+shader cost more than the cast, and real models were faster on the GPU on all but one of the GPUs measured.
+The rule needs no device, so the application asks it before starting one. It is the same for every device,
+and on one virtual GPU it called queries faster that were not.
 
 `apply_compute_backend_setting()` makes the dispatcher follow it. The GUI calls it once the app
 configuration is loaded and again whenever the setting changes, and the next slice follows the change. A
@@ -144,12 +153,13 @@ Three environment variables stand beside the setting:
 
 | Variable | Meaning |
 |---|---|
-| `ORCA_COMPUTE_BACKEND` | `cpu`, `auto` or `gpu`: takes the setting's place. The command line has no setting, so there the variable alone says where the ops run, and without it they run on the CPU. |
+| `ORCA_COMPUTE_BACKEND` | `cpu`, `auto` or `gpu`: takes the setting's place. The command line has no setting, so there the variable alone says where the ops run, and without it they run as under Auto. |
 | `ORCA_COMPUTE_DEVICE` | Only a device whose name contains this. |
 | `ORCA_COMPUTE_SOFTWARE_DEVICE` | `1` to take a software device as well. |
 
 The process has one wgpu backend, which every dispatcher that follows the setting shares. It is made by the
-first op that is offered to it, so its device starts then and not with the application. The log names the
+first op that is offered to it, so its device starts then and not with the application; under Auto that is
+the first op large enough for it. The log names the
 device and the time it took to start, which that op waits for and which is not in the op's own time. At
 level debug it has the rays each op left to the CPU and the parts of its time. A machine without a usable
 device is found out once: the log says why, and every op runs on the CPU. The backend is never released: it

@@ -12,6 +12,7 @@
 
 #include "libslic3r/Compute/Backend.hpp"
 #include "libslic3r/Compute/Dispatcher.hpp"
+#include "libslic3r/Compute/OccludedRays.hpp"
 #include "libslic3r/Compute/WgpuBackend.hpp"
 
 namespace Slic3r::Compute {
@@ -78,7 +79,7 @@ Preference compute_preference(const std::string &setting, const std::string &env
 {
     if (const std::optional<Preference> forced = preference_of_setting(environment))
         return *forced;
-    return preference_of_setting(setting).value_or(Preference::CpuOnly);
+    return preference_of_setting(setting).value_or(Preference::Auto);
 }
 
 void apply_compute_backend_setting(const std::string &setting, Dispatcher &dispatcher)
@@ -90,7 +91,7 @@ void apply_compute_backend_setting(const std::string &setting, Dispatcher &dispa
 
     const Preference preference = compute_preference(setting, forced);
     if (preference != Preference::CpuOnly)
-        dispatcher.set_backend_factory(application_backend);
+        dispatcher.set_backend_factory(application_backend, [](const OccludedRaysQuery &query) { return large_enough_for_wgpu(query); });
     dispatcher.set_preference(preference);
 }
 

@@ -1234,8 +1234,8 @@ int CLI::run(int argc, char **argv)
 #endif
 
 #ifdef ORCA_GPU_COMPUTE
-    // Where the compute ops run. The command line has no setting and follows the environment alone; the GUI
-    // applies its own setting once the app configuration is loaded.
+    // Where the compute ops run. The command line has no setting: it follows ORCA_COMPUTE_BACKEND, and Auto
+    // without it. The GUI applies its own setting once the app configuration is loaded.
     Slic3r::Compute::apply_compute_backend_setting({});
 #endif
 

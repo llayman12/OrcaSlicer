@@ -437,7 +437,7 @@ Fit WgpuBackend::fit(const OccludedRaysQuery &query) const
     // The root's box holds the mesh.
     if (! nodes.front().is_valid() || ! usable(nodes.front().bbox.min()) || ! usable(nodes.front().bbox.max()))
         return Fit::Unsupported;
-    if (m_software || triangles < m_options.faster_from_triangles || samples * directions < m_options.faster_from_rays)
+    if (m_software || ! large_enough_for_wgpu(query, m_options))
         return Fit::Supported;
     return Fit::Faster;
 }
@@ -680,6 +680,12 @@ std::shared_ptr<Backend> make_wgpu_backend(const WgpuBackendOptions &options, st
         why_not = e.what();
         return nullptr;
     }
+}
+
+bool large_enough_for_wgpu(const OccludedRaysQuery &query, const WgpuBackendOptions &options)
+{
+    return query.mesh.indices.size() >= options.faster_from_triangles &&
+           query.samples.positions.size() * query.directions.size() >= options.faster_from_rays;
 }
 
 } // namespace Slic3r::Compute

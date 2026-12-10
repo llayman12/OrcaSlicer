@@ -223,6 +223,10 @@ jobs:
           echo "PERF_BIN=$perf" >> "$GITHUB_ENV"
 
       - name: Slice the corpus
+        env:
+          # The CPU path, in the build with the option as well, where the default is Auto: looking for a device
+          # would add to the times this step records.
+          ORCA_COMPUTE_BACKEND: cpu
         run: |
           python3 tools/compute-bench/run_corpus.py --bin "$ORCA_BIN" --out "$RUNNER_TEMP/compute-bench" \
             --work "$RUNNER_TEMP/compute-bench-work" ${PERF_BIN:+--perf "$PERF_BIN"}

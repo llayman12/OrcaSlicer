@@ -41,15 +41,24 @@ void Dispatcher::set_backend(std::shared_ptr<Backend> backend)
     std::lock_guard<std::mutex> lock(m_backend_mutex);
     m_backend          = std::move(backend);
     m_backend_factory  = nullptr;
+    m_worth_starting   = nullptr;
     m_backend_failures = 0;
 }
 
-void Dispatcher::set_backend_factory(std::function<std::shared_ptr<Backend>()> factory)
+void Dispatcher::set_backend_factory(std::function<std::shared_ptr<Backend>()>  factory,
+                                     std::function<bool(const OccludedRaysQuery &)> worth_starting)
 {
     std::lock_guard<std::mutex> lock(m_backend_mutex);
     m_backend          = nullptr;
     m_backend_factory  = std::move(factory);
+    m_worth_starting   = std::move(worth_starting);
     m_backend_failures = 0;
+}
+
+bool Dispatcher::backend_worth_starting(const OccludedRaysQuery &query)
+{
+    std::lock_guard<std::mutex> lock(m_backend_mutex);
+    return ! m_backend_factory || ! m_worth_starting || m_worth_starting(query);
 }
 
 std::shared_ptr<Backend> Dispatcher::usable_backend()
@@ -80,7 +89,9 @@ void Dispatcher::backend_failed(const Backend &backend, const char *op, const st
 std::vector<int> Dispatcher::count_occluded_rays(const OccludedRaysQuery &query)
 {
     const size_t rays = query.samples.positions.size() * query.directions.size();
-    if (const std::shared_ptr<Backend> backend = this->usable_backend()) {
+    // Under Auto a query too small to gain from a device does not start one.
+    const bool may_start = m_preference != Preference::Auto || this->backend_worth_starting(query);
+    if (const std::shared_ptr<Backend> backend = may_start ? this->usable_backend() : nullptr) {
         try {
             const Fit fit = backend->fit(query);
             if (fit == Fit::Faster || (fit == Fit::Supported && m_preference == Preference::GpuPreferred)) {
