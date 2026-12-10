@@ -40,6 +40,16 @@ Branch or commit of llayman12/OrcaSlicer to take the corpus from. Default: featu
 .PARAMETER SoftwareDevice
 Lets the backend take a software device, which is slower than the CPU. Only for checking this script on a
 machine without a GPU.
+
+.PARAMETER Model
+Your own models (STL, 3MF, OBJ...) to slice as well, each as a case named after its file. They are sliced
+with the corpus's printer, process and filament, and stay on this machine.
+
+.PARAMETER OnlyModels
+Slice only the models given with -Model, not the corpus.
+
+.EXAMPLE
+powershell -ExecutionPolicy Bypass -File time_on_windows.ps1 -App "$env:USERPROFILE\Downloads\OrcaSlicer_Windows_V2.6.0-dev_x64_portable.zip" -Model "$env:USERPROFILE\Downloads\lamp.stl" -OnlyModels
 #>
 param(
     [Parameter(Mandatory = $true)][string]$App,
@@ -47,7 +57,9 @@ param(
     [int]$Repeat = 3,
     [string]$Device = '',
     [string]$Ref = 'feature/compute-backend',
-    [switch]$SoftwareDevice
+    [switch]$SoftwareDevice,
+    [string[]]$Model = @(),
+    [switch]$OnlyModels
 )
 
 $ErrorActionPreference = 'Stop'
@@ -134,7 +146,40 @@ foreach ($file in $files) {
 }
 $runner = Join-Path $src 'tools/compute-bench/run_corpus.py'
 $fingerprint = Join-Path $src 'scripts/gcode_fingerprint.py'
-$cases = @((Get-Content -Raw (Join-Path $src 'tools/compute-bench/corpus.json') | ConvertFrom-Json).cases | ForEach-Object { $_.id })
+$corpus = Join-Path $src 'tools/compute-bench/corpus.json'
+
+# Your own models, as cases of the corpus the runner reads. Python edits the JSON, as Windows PowerShell's
+# ConvertTo-Json changes what it does not understand, from a file, as Windows PowerShell drops the double
+# quotes inside an argument it passes to a program.
+if ($OnlyModels -and -not $Model) { throw '-OnlyModels needs at least one -Model.' }
+if ($Model) {
+    $paths = @($Model | ForEach-Object {
+        if (-not (Test-Path $_ -PathType Leaf)) { throw "No model at $_" }
+        (Resolve-Path $_).Path
+    })
+    $edit = @'
+import json, re, sys
+corpus, only, paths = sys.argv[1], sys.argv[2] == "1", sys.argv[3:]
+data = json.load(open(corpus, encoding="utf-8"))
+cases = [] if only else data["cases"]
+taken = {case["id"] for case in cases}
+for path in paths:
+    base = re.sub(r"[^a-z0-9]+", "_", re.split(r"[\\/]", path)[-1].rsplit(".", 1)[0].lower()).strip("_") or "model"
+    name, n = base, 2
+    while name in taken:
+        name, n = f"{base}_{n}", n + 1
+    taken.add(name)
+    cases.append({"id": name, "model": path})
+data["cases"] = cases
+json.dump(data, open(corpus, "w", encoding="utf-8"), indent=1)
+'@
+    $editor = Join-Path $Out 'add_models.py'
+    Set-Content -Path $editor -Value $edit -Encoding ASCII
+    $result = Get-PythonOutput (@($editor, $corpus, $(if ($OnlyModels) { '1' } else { '0' })) + $paths)
+    if ($result.code -ne 0) { throw "Could not add the models: $($result.text)" }
+}
+$cases = @((Get-Content -Raw $corpus | ConvertFrom-Json).cases | ForEach-Object { $_.id })
+Write-Host "Cases: $($cases -join ', ')"
 
 # The rounds. ORCA_COMPUTE_BACKEND takes the place of the Preferences setting. The work folder is shared,
 # so the generated models are made once.

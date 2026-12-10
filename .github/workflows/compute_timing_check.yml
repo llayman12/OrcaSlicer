@@ -39,6 +39,7 @@ jobs:
           lfs: 'false'
           sparse-checkout: |
             /tools/compute-timing/
+            /resources/handy_models/3DBenchy.drc
           sparse-checkout-cone-mode: false
       - name: Download the portable build
         uses: actions/download-artifact@v8
@@ -66,6 +67,21 @@ jobs:
           if ($results -notmatch 'plate_64_cubes\s+64\s+\d+\.\d+\s+\d+\.\d+') { $problems += 'no ray cast times for plate_64_cubes' }
           if ($results -notmatch 'Backend start-up per slice: median') { $problems += 'no backend start-up times' }
           if ($results -match 'Runs where a case failed') { $problems += 'a case failed' }
+          if ($problems) { $problems | ForEach-Object { Write-Host "::error::$_" }; exit 1 }
+      # A model of one's own, alone, as the owner times his: the Benchy from a path outside the corpus.
+      - name: Run the script on one model of one's own
+        shell: powershell
+        run: |
+          Copy-Item resources\handy_models\3DBenchy.drc "$env:RUNNER_TEMP\My Benchy.drc"
+          .\tools\compute-timing\time_on_windows.ps1 -App "$env:RUNNER_TEMP\app" -Out "$env:RUNNER_TEMP\timing-model" -Repeat 1 -Ref "${{ github.sha }}" -SoftwareDevice -Model "$env:RUNNER_TEMP\My Benchy.drc" -OnlyModels
+          $results = Get-Content -Raw "$env:RUNNER_TEMP\timing-model\results.txt"
+          "## results.txt, one model`n``````n$results`n``````" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          $problems = @()
+          if ($results -notmatch '(?m)^my_benchy\s+\d+\.\d+\s+\d+\.\d+\s+\d+\.\d+') { $problems += 'no slice times for the model' }
+          if ($results -match '(?m)^benchy\s') { $problems += 'the corpus was sliced as well' }
+          foreach ($mode in 'auto', 'gpu') {
+            if ($results -notmatch "(?m)^${mode}: the same in all 1 runs") { $problems += "the $mode G-code of the model is not reported the same" }
+          }
           if ($problems) { $problems | ForEach-Object { Write-Host "::error::$_" }; exit 1 }
       - name: Upload the results
         if: ${{ !cancelled() }}
