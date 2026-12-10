@@ -57,8 +57,10 @@ checks on macOS and Windows.
 
 With the option off, none of the wgpu sources are compiled, nothing is downloaded, the Preferences row does
 not exist, and the lines in `OrcaSlicer.cpp`, `GUI_App.cpp` and `PreferenceOps.cpp` are inside
-`#ifdef ORCA_GPU_COMPUTE`. With it on and the setting never saved, the CPU runs every op. That default is a
-placeholder: the default of the setting is the owner's decision.
+`#ifdef ORCA_GPU_COMPUTE`. With it on and the setting never saved, the ops run as under Auto: an object
+whose mesh has at least 1,000 triangles and whose ray cast has at least 100,000 rays goes to the GPU, and
+the device starts at the first such object. The command line follows the same default unless
+`ORCA_COMPUTE_BACKEND` says otherwise.
 
 ## Where the backend gave the CPU's answer
 
@@ -282,6 +284,31 @@ The ray casts' times are the ops' own, summed over a slice's ops, which overlap 
   times against 1.6 to 2.2, although the CPU has 12 cores in place of 2. The whole-slice gains are about the
   same: the plate 1.4 to 1.7 times against 1.9, the project unresolved against 1.26.
 
+### A large, detailed model on the Intel GPU
+
+A lamp of 291,200 triangles and 144 by 144 by 139 mm that the owner supplied (not in the corpus or the
+repository), sliced with the corpus's settings on the machine with the Intel HD Graphics 5300, the CI build
+of `0365e5c1d`, on the CPU and on Auto in turns, two rounds:
+
+| | Round 1 | Round 2 |
+|---|---:|---:|
+| Slice on the CPU, s | 134.5 | 145.2 |
+| Slice on Auto, s | 136.1 | 132.6 |
+| Ray cast on the CPU, s | 5.34 | 3.70 |
+| Ray cast on the GPU, s | 2.15 | 1.70 |
+| G-code stage on the CPU, s | 30.1 | 30.7 |
+| G-code stage on Auto, s | 26.4 | 24.4 |
+
+- **Auto put its one ray cast on the GPU**, as its mesh is far above the rule's 1,000 triangles, and the
+  G-code was the CPU's in all three comparisons.
+- **The cast is 2.2 to 2.5 times as fast on the GPU, and the slice does not change measurably.** The cast is
+  3 to 4% of a slice that spends 46 s on walls, 47 s on infill and 30 s on G-code. Its 2 to 3 s saved are
+  inside the 11 s the CPU slices differed by.
+- **What a detailed model shows about this op.** Every object casts 750,000 rays, the Benchy as the lamp, so
+  the cast grows with the mesh's detail only through the depth of its tree, while walls and infill grow with
+  the model's size and detail. The larger the model, the smaller the cast's share. The op gains on plates of
+  many objects, which cast once each.
+
 ### The op alone
 
 Seconds for one object's 750,000 rays: the CPU op with all the machine's cores, and the backend's second
@@ -365,8 +392,8 @@ op, whose own time was 0.7 s. The time of making the backend was only logged fro
 the 6 seconds did not occur, so where they went is not measured. Loading the Vulkan driver from disk for the
 first time is the likely place: Mesa's software driver brings LLVM with it, and the job had installed it just
 before. On the Intel GPU, in the application, making the backend took 0.04 to 0.13 s in each of 24 processes, the
-first one included. Under Auto the backend is made before it is asked whether the query suits it, so the
-Gyroid boxes paid that as well.
+first one included. In those runs Auto made the backend before asking whether the query suited it, so the
+Gyroid boxes paid that as well. Auto now asks the size rule first and starts no device for them.
 
 On the Iris Xe laptop under Windows, making the backend took a median of 0.55 s, 0.33 to 0.73 s, in 21
 processes, and 0.16 to 0.18 s on the Windows runner's software device. Where the half second goes is not
@@ -424,9 +451,11 @@ first in place of stage A.
 
 - **A machine with a discrete GPU to time on.** The two real GPUs timed are integrated Intel ones. The
   owner's.
-- **The default of the setting**: Auto or CPU only. The owner's. Auto rests on the threshold rule above,
-  which was wrong on one of four GPUs, and costs the first slice of a session about half a second on the
-  Windows laptop.
+- **The default of the setting is Auto**, the owner's decision of 2026-12-09: "the decision to be made
+  automatically by the size and complexity of the model". Auto asks the size rule before it starts a device,
+  so a session that slices only small models starts none. The rule is the same on every device and was
+  wrong on one of four GPUs. Upstream may still ask for CPU only, as its guide wants new behaviour off by
+  default; the CMake option is off by default either way.
 - **Sharing seam visibility between identical objects on the CPU**: outside the compute layer, and it changes
   nothing in the G-code if nothing object-specific feeds the ray cast, which is not yet confirmed in the code.
 - **The next stage.** The profile's second is the Gyroid field, which cannot be byte-identical and needs the
