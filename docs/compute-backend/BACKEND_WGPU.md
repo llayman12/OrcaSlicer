@@ -33,6 +33,9 @@ checks on macOS and Windows.
   times as fast on the GPU**, and the plate of 64 cubes slices 1.4 to 1.7 times as fast. The other cases are
   inside that laptop's noise, which reached 1.2 times between modes doing the same work. Making the backend
   costs about half a second there, once per process.
+- **A large, detailed model goes to the GPU on Auto and its slice does not change.** A lamp of 291,200
+  triangles casts its rays 2.2 to 3.7 times as fast on the GPU, but the cast is 2 to 4% of its slice. On the
+  laptop the 0.37 s it saves are the 0.38 s the device takes to start.
 - **For four of the seven corpus cases no backend of this op can matter.** The ray cast is 0.1 to 2.3% of
   those slices on a runner's four cores. It is about a fifth of the Benchy's, about half of the three-object
   project's and about three quarters of the plate of 64 cubes'.
@@ -188,9 +191,11 @@ spread, and nothing else measured can:
 
 ## Tests
 
-`tests/libslic3r/test_compute.cpp` has 25 test cases, 10 of them compiled only with the option on: the wgpu
-backend's and the setting's. The backend's tests compare its counts with the CPU op's for a field of boxes, with batches small
-enough that one op takes many runs of the shader, with samples it cannot send to the device (far from the
+`tests/libslic3r/test_compute.cpp` has 28 test cases, 11 of them compiled only with the option on: the wgpu
+backend's and the setting's. The dispatcher's tests check that Auto starts no backend for a query its factory
+calls not worth one, and that GPU preferred does. The backend's tests check the size rule at its two limits
+and compare its counts with the CPU op's for a field of boxes, with batches small enough that one op takes
+many runs of the shader, with samples it cannot send to the device (far from the
 mesh, a zero normal, a NaN position), and from several threads at once. They check that it leaves a query
 with negative volumes and a mesh beyond ±1e6 to the CPU, that a device given no time to answer is given up on
 and the CPU answers, and that no backend is made of a device the machine does not have.
@@ -284,11 +289,11 @@ The ray casts' times are the ops' own, summed over a slice's ops, which overlap 
   times against 1.6 to 2.2, although the CPU has 12 cores in place of 2. The whole-slice gains are about the
   same: the plate 1.4 to 1.7 times against 1.9, the project unresolved against 1.26.
 
-### A large, detailed model on the Intel GPU
+### A large, detailed model
 
 A lamp of 291,200 triangles and 144 by 144 by 139 mm that the owner supplied (not in the corpus or the
-repository), sliced with the corpus's settings on the machine with the Intel HD Graphics 5300, the CI build
-of `0365e5c1d`, on the CPU and on Auto in turns, two rounds:
+repository), sliced with the corpus's settings. First on the machine with the Intel HD Graphics 5300, the CI
+build of `0365e5c1d`, on the CPU and on Auto in turns, two rounds:
 
 | | Round 1 | Round 2 |
 |---|---:|---:|
@@ -308,6 +313,25 @@ of `0365e5c1d`, on the CPU and on Auto in turns, two rounds:
   the cast grows with the mesh's detail only through the depth of its tree, while walls and infill grow with
   the model's size and detail. The larger the model, the smaller the cast's share. The op gains on plates of
   many objects, which cast once each.
+
+Then on the Iris Xe laptop, the build of run 48386943656, with `time_on_windows.ps1 -Model <the lamp>
+-OnlyModels`: three rounds, each once on the CPU, on Auto and with every op on the GPU, each slice a process
+of its own. Best of the rounds, seconds:
+
+| Slice: CPU | Auto | GPU | Ray cast: CPU | GPU | CPU over GPU | Making the backend, median | Auto put on the GPU |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| 23.99 | 24.77 | 24.80 | 0.505 | 0.137 | 3.68 | 0.379 (0.331 to 0.488) | 1 of 1 |
+
+- **Every slice gave the G-code of the first CPU slice**, the other two on the CPU and all six on Auto and on
+  the GPU.
+- **The cast is 2% of the slice and its gain is the start-up.** It saves 0.37 s, and making the backend took
+  0.38 s in the same processes, so a process that slices the lamp once, as the command line does, gains
+  nothing. The slices' 0.97 times is inside a spread of 1.77 times between the rounds of one mode.
+- **In the application the start-up comes once per session**, so each later slice of the lamp would save the
+  0.37 s, about 1.5% of its slice, which this laptop cannot measure.
+- **The laptop's CPU is the fast side here.** Its 12 cores cast the lamp's rays in 0.5 s, against 3.7 to 5.3
+  s on the 2014 machine's two; the GPU's lead in the cast is larger on the laptop, 3.7 against 2.2 to 2.5
+  times.
 
 ### The op alone
 
@@ -400,7 +424,7 @@ processes, and 0.16 to 0.18 s on the Windows runner's software device. Where the
 measured. The shader is compiled by FXC there, and then by the GPU's driver; DXC or a pipeline cache might
 shorten it, and neither has been tried. The application makes the backend once per process, at the first op
 that may use it, so a session pays it once. A command-line slice is a process of its own and pays it every
-time, which for the Benchy is more than the 0.24 s the op saves.
+time, which for the Benchy is more than the 0.24 s the op saves and for the lamp about the 0.37 s it saves.
 
 This matters for the default of the setting. A first slice that waits seconds for a driver is a regression
 against the CPU for a Benchy, whatever the op gains, and it has been seen on the software driver only. Half
@@ -456,6 +480,10 @@ first in place of stage A.
   so a session that slices only small models starts none. The rule is the same on every device and was
   wrong on one of four GPUs. Upstream may still ask for CPU only, as its guide wants new behaviour off by
   default; the CMake option is off by default either way.
+- **Whether Auto should weigh the device's start-up.** The size rule asks whether the op is faster on the
+  GPU, not whether it saves more than starting the device costs. For the lamp on the laptop the two are
+  equal, so its first slice of a session gains nothing and the later ones gain the op's saving. Starting the
+  device in the background when the application opens would take the start-up off every slice. The owner's.
 - **Sharing seam visibility between identical objects on the CPU**: outside the compute layer, and it changes
   nothing in the G-code if nothing object-specific feeds the ray cast, which is not yet confirmed in the code.
 - **The next stage.** The profile's second is the Gyroid field, which cannot be byte-identical and needs the
