@@ -52,7 +52,7 @@ checks on macOS and Windows.
 | The rays of a sample and the test of one ray, as two functions that the CPU op and the backend both call | `src/libslic3r/Compute/OccludedRays.cpp` |
 | A backend says how a query fits it (`Fit`), and is made on first use | `Compute/Backend.hpp`, `Compute/Dispatcher.cpp` |
 | The wgpu backend: single-precision WGSL shader with error bounds, uncertain rays re-tested by the CPU function | `Compute/WgpuBackend.cpp`, `Compute/OccludedRaysWgsl.hpp` |
-| The Preferences setting "Compute backend" (CPU only, Auto, GPU preferred; app-config key `compute_backend`), applied at start-up and on change. `ORCA_COMPUTE_BACKEND` takes its place where set, and is all the command line follows; `ORCA_COMPUTE_DEVICE` and `ORCA_COMPUTE_SOFTWARE_DEVICE` pick the device | `Compute/Setup.cpp`, `src/OrcaSlicer.cpp`, `GUI/GUI_App.cpp`, `GUI/Operations/PreferenceOps.cpp` |
+| The Preferences setting "Compute backend" (Auto, CPU only, GPU preferred; app-config key `compute_backend`), applied at start-up and on change. `ORCA_COMPUTE_BACKEND` takes its place where set, and is all the command line follows; `ORCA_COMPUTE_DEVICE` and `ORCA_COMPUTE_SOFTWARE_DEVICE` pick the device | `Compute/Setup.cpp`, `src/OrcaSlicer.cpp`, `GUI/GUI_App.cpp`, `GUI/Operations/PreferenceOps.cpp` |
 | The CMake option, off by default, and wgpu-native v29.0.1.1 as a pinned download checked by SHA-256, or a directory given with `WGPU_NATIVE_DIR` | `CMakeLists.txt`, `cmake/modules/WgpuNative.cmake` |
 | Unit tests of the dispatcher and of the backend | `tests/libslic3r/test_compute.cpp` |
 | CI: the spike runs the backend against the op on every system; a second bench workflow builds with the option on, runs the backend's tests on a software device and slices the corpus on the CPU and on the backend; a third does the same for the macOS arm64 and Windows x64 applications | `.github/workflows/compute_spike_vulkan.yml`, `compute_bench.yml`, `compute_bench_gpu.yml`, `compute_backend_os.yml` |
@@ -468,8 +468,9 @@ first in place of stage A.
 ## What has not run
 
 - An AMD or NVIDIA GPU, and a discrete GPU of any make.
-- The Preferences row in a running application. It is built and its table is tested; nobody has opened it,
-  changed it and sliced.
+- A slice in the running application, timed or compared. The Preferences row has been opened once: the
+  owner started the Windows build of `287087b13` (run 48485031848), with a settings folder of its own, and
+  reported that it works.
 
 ## Open, and whose decision
 
